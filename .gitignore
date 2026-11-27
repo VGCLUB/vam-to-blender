@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Blender test & backup files
+*.blend
+*.blend1
+*.blend2
+
+# Video / tutorial production artifacts
+explainer_video/
+explainer_video_v2/
+
+# Packaged releases (published via GitHub Releases)
+*.zip
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
