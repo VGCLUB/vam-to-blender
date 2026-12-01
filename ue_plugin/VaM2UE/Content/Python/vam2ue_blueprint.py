@@ -43,57 +43,80 @@ def create_modular_character_blueprint(char_name, body_mesh, child_parts, groom_
     bp_path = f"{dest_dir}/{bp_name}"
 
     if EAL.does_asset_exist(bp_path):
-        EAL.delete_asset(bp_path)
-
-    factory = unreal.BlueprintFactory()
-    factory.set_editor_property("parent_class", unreal.Actor)
-    bp = AT.create_asset(bp_name, dest_dir, unreal.Blueprint, factory)
+        bp = unreal.load_asset(bp_path)
+    else:
+        factory = unreal.BlueprintFactory()
+        factory.set_editor_property("parent_class", unreal.Actor)
+        bp = AT.create_asset(bp_name, dest_dir, unreal.Blueprint, factory)
     if bp is None:
-        unreal.log_warning(f"[VaM2UE] Could not create Blueprint: {bp_path}")
+        unreal.log_warning(f"[VaM2UE] Could not create or load Blueprint: {bp_path}")
         return None
 
     try:
         subsys = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+        sdl = unreal.SubobjectDataBlueprintFunctionLibrary
         handles = subsys.k2_gather_subobject_data_for_blueprint(bp)
         root_handle = handles[0] if handles else None
 
-        # 1. Add Body SkeletalMeshComponent under DefaultSceneRoot
-        body_params = unreal.AddNewSubobjectParams(
-            parent_handle=root_handle,
-            new_class=unreal.SkeletalMeshComponent,
-            blueprint_context=bp,
-        )
-        body_handle, fail_reason = subsys.add_new_subobject(body_params)
-        if not body_handle or not subsys.is_valid_subobject_handle(body_handle):
-            unreal.log_warning(f"[VaM2UE] Add Body subobject failed: {fail_reason}")
-            return bp
+        def _get_obj(data):
+            if hasattr(sdl, "get_associated_object"):
+                return sdl.get_associated_object(data)
+            return sdl.get_object(data)
 
-        subsys.rename_subobject(body_handle, unreal.Text("Body"))
-        body_data = subsys.k2_find_subobject_data_from_handle(body_handle)
-        body_comp = unreal.SubobjectDataBlueprintFunctionLibrary.get_object(body_data)
-        if body_comp is not None:
-            _safe_set_skeletal_mesh(body_comp, body_mesh)
+        # Check for existing subobjects by display name so re-importing updates in place cleanly!
+        existing_by_name = {}
+        for h in handles:
+            d = subsys.k2_find_subobject_data_from_handle(h)
+            obj = _get_obj(d)
+            if obj is not None:
+                disp = str(sdl.get_display_name(d)) if hasattr(sdl, "get_display_name") else ""
+                for key in (disp, obj.get_name().replace("_GEN_VARIABLE", "")):
+                    if key:
+                        existing_by_name[key] = (h, obj)
 
-        # 2. Add each modular Clothing & Hair Card SkeletalMeshComponent as child of Body
-        for pname, role, sm in child_parts:
-            if sm is None:
-                continue
-            c_params = unreal.AddNewSubobjectParams(
-                parent_handle=body_handle,
+        # 1. Ensure Body SkeletalMeshComponent exists under DefaultSceneRoot
+        if "Body" in existing_by_name:
+            body_handle, body_comp = existing_by_name["Body"]
+        else:
+            body_params = unreal.AddNewSubobjectParams(
+                parent_handle=root_handle,
                 new_class=unreal.SkeletalMeshComponent,
                 blueprint_context=bp,
             )
-            c_handle, c_fail = subsys.add_new_subobject(c_params)
-            if not c_handle or not subsys.is_valid_subobject_handle(c_handle):
-                unreal.log_warning(f"[VaM2UE] Add part subobject ({pname}) failed: {c_fail}")
+            body_handle, fail_reason = subsys.add_new_subobject(body_params)
+            if not body_handle or not sdl.is_handle_valid(body_handle):
+                unreal.log_warning(f"[VaM2UE] Add Body subobject failed: {fail_reason}")
+                return bp
+            subsys.rename_subobject(body_handle, unreal.Text("Body"))
+            body_data = subsys.k2_find_subobject_data_from_handle(body_handle)
+            body_comp = _get_obj(body_data)
+
+        if body_comp is not None:
+            _safe_set_skeletal_mesh(body_comp, body_mesh)
+
+        # 2. Ensure each modular Clothing & Hair Card SkeletalMeshComponent exists as child of Body
+        for pname, role, sm in child_parts:
+            if sm is None:
                 continue
             safe_comp_name = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in pname) or "Part"
-            subsys.rename_subobject(c_handle, unreal.Text(safe_comp_name))
-            c_data = subsys.k2_find_subobject_data_from_handle(c_handle)
-            c_comp = unreal.SubobjectDataBlueprintFunctionLibrary.get_object(c_data)
+            if safe_comp_name in existing_by_name:
+                c_handle, c_comp = existing_by_name[safe_comp_name]
+            else:
+                c_params = unreal.AddNewSubobjectParams(
+                    parent_handle=body_handle,
+                    new_class=unreal.SkeletalMeshComponent,
+                    blueprint_context=bp,
+                )
+                c_handle, c_fail = subsys.add_new_subobject(c_params)
+                if not c_handle or not sdl.is_handle_valid(c_handle):
+                    unreal.log_warning(f"[VaM2UE] Add part subobject ({pname}) failed: {c_fail}")
+                    continue
+                subsys.rename_subobject(c_handle, unreal.Text(safe_comp_name))
+                c_data = subsys.k2_find_subobject_data_from_handle(c_handle)
+                c_comp = _get_obj(c_data)
+
             if c_comp is not None:
                 _safe_set_skeletal_mesh(c_comp, sm)
-                # Wire LeaderPoseComponent directly on the template component so animation syncs automatically!
                 if body_comp is not None:
                     try:
                         c_comp.set_leader_pose_component(body_comp)
@@ -108,23 +131,28 @@ def create_modular_character_blueprint(char_name, body_mesh, child_parts, groom_
             for gname, g_asset, g_binding in groom_bindings:
                 if g_asset is None:
                     continue
-                g_params = unreal.AddNewSubobjectParams(
-                    parent_handle=body_handle,
-                    new_class=unreal.GroomComponent,
-                    blueprint_context=bp,
-                )
-                g_handle, _ = subsys.add_new_subobject(g_params)
-                if g_handle and subsys.is_valid_subobject_handle(g_handle):
-                    subsys.rename_subobject(g_handle, unreal.Text(f"Groom_{gname}"))
+                g_comp_name = f"Groom_{gname}"
+                if g_comp_name in existing_by_name:
+                    g_handle, g_comp = existing_by_name[g_comp_name]
+                else:
+                    g_params = unreal.AddNewSubobjectParams(
+                        parent_handle=body_handle,
+                        new_class=unreal.GroomComponent,
+                        blueprint_context=bp,
+                    )
+                    g_handle, _ = subsys.add_new_subobject(g_params)
+                    if not (g_handle and sdl.is_handle_valid(g_handle)):
+                        continue
+                    subsys.rename_subobject(g_handle, unreal.Text(g_comp_name))
                     g_data = subsys.k2_find_subobject_data_from_handle(g_handle)
-                    g_comp = unreal.SubobjectDataBlueprintFunctionLibrary.get_object(g_data)
-                    if g_comp is not None:
-                        try:
-                            g_comp.set_groom_asset(g_asset)
-                            if g_binding is not None:
-                                g_comp.set_binding_asset(g_binding)
-                        except Exception:
-                            pass
+                    g_comp = _get_obj(g_data)
+                if g_comp is not None:
+                    try:
+                        g_comp.set_groom_asset(g_asset)
+                        if g_binding is not None:
+                            g_comp.set_binding_asset(g_binding)
+                    except Exception:
+                        pass
 
         # Compile Blueprint cleanly
         try:

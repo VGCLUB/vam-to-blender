@@ -87,15 +87,18 @@ def _import_skeletal_part(mesh_abs_path, dest_dir, asset_name, is_primary, share
     if skel_mesh is None:
         return None, None
 
-    # For GLB parts imported via Interchange, enforce shared canonical Skeleton if requested
+    # For GLB parts imported via Interchange, bind shared canonical Skeleton if supported
     if shared_skeleton is not None:
         try:
             cur_skel = skel_mesh.get_editor_property("skeleton")
-            if cur_skel != shared_skeleton:
-                skel_mesh.set_editor_property("skeleton", shared_skeleton)
-                skel_mesh.post_edit_change()
-        except Exception as exc:
-            unreal.log_warning(f"[VaM2UE] Shared skeleton assignment note ({asset_name}): {exc}")
+            if cur_skel != shared_skeleton and hasattr(skel_mesh, "set_skeleton"):
+                skel_mesh.set_skeleton(shared_skeleton)
+                try:
+                    skel_mesh.modify()
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     skel = skel_mesh.get_editor_property("skeleton")
     return skel_mesh, skel

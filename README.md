@@ -1,17 +1,33 @@
-# VaM2Blender v2.0 — Virt-A-Mate ↔ Blender 5.1 全双向人物互通插件
+# VaM2Blender & UE v3.0 — Virt-A-Mate ↔ Blender 5.1 → Unreal Engine 5 全流程人物互通套件
 
-一套双端配套插件（**VaM C# 双向桥接插件** + **Blender 5.1 双向导入/导回插件**），支持 **VaM → Blender 1:1 完整导入** 与 **Blender 精修 → VaM 一键无损导回**：
+一套三端配套免费开源插件（**VaM C# 插件** + **Blender 4.2–5.1 插件** + **UE 5.3–5.8 纯 Python 编辑器插件 `VaM2UE`**），在 v2.0「VaM ↔ Blender 双向修改导回」的基础上，v3.0 全面新增 **4 大核心能力**：
 
-### VaM → Blender 5.1（完整导入）
-- **身体网格 + 完整骨架与蒙皮权重**：保留四边面拓扑（Quad）、UV、多材质槽、完整 `DAZBone` 骨骼层级与权重，以及 v2.0 专用 `body_roundtrip.bin` UV→Base 顶点映射表。
-- **所有穿戴衣物**：自动导出全部已启用衣物（`DAZSkinWrap` / `DAZMesh` / 刚体配饰），自动传递骨骼权重，并可选将 VaM 实时布料模拟褶皱保存为 `VaM_LiveSim` 形态键。
-- **头发（网格头发 + VaM 动态模拟头发 Sim Hair）**：同时支持普通网格头发和 `GPUTools.Hair` 动态物理发丝，默认导入为 **Blender 5.1 原生 Hair Curves**（支持数万根细腻发丝，EEVEE/Cycles 丝滑渲染），也支持 **3D 曲线** 或 **发片网格**。
-- **全部贴图与 1:1 PBR 材质**：自动抓取皮肤、红唇、眼睛、睫毛、衣服、金属配饰、头发的所有贴图与 VaM 着色器参数，自动解包 DXT5nm 法线，并默认启用 `Khronos PBR Neutral` 色彩管理。
+### v3.0 全新特性
+1. **VaM 形态键映射进 Blender（带分组滑条 + 智能防冲突回导）**：
+   - VaM 端按预设（默认「当前激活 + 脸部/身形核心 + ARKit 52 表情」或自定义关键词）导出稀疏二进制形态键 `body_morphs.v2bmk`，自动过滤会移动骨骼的特殊 Morph，杜绝关节错位。
+   - Blender 端精确反推零漂移 `Basis`（导入即 1:1 还原 VaM 当前容貌，滑条停在真实数值），侧栏提供「**VaM 形态键控制**」面板（支持按 `脸部 / 身形 / 表情 / ARKit 52 / 已修改` 筛选与中英文关键词搜索）。
+   - 内置 **「衣服自动贴合当前身材 (Refit)」**（快速 NumPy 三角形重心传递），修改胸/腰/臀后衣服零穿模。
+   - 导回 VaM 时自动分离「原生滑条数值更新 (`morphValueUpdates`)」与「手雕残差增量 (`.vmi/.vmb`)」，绝不叠加变形。
+2. **Blender 便捷贴图工作台（一键换图 / 手绘 / 实时调色烘焙 / 外编联动）**：
+   - 侧栏集中管理人脸、躯干、四肢、唇部、虹膜、睫毛、衣物贴图槽位。
+   - 支持 **一键替换贴图**（换人脸贴图自动联动 Face / Lips / Ears / Nostrils / EyeSocket / Head 同组 UDIM）、**一键进入 Texture Paint 手绘**、**非破坏性色相/明暗/对比度/润妆实时微调 + 毫秒级 NumPy 烘焙**、**外部 Photoshop 打开与一键刷新**、**一键还原原图**。
+3. **VaM → Unreal Engine 5 直导（免开 Blender！）**：
+   - VaM 插件内新增 **`EXPORT PERSON DIRECTLY TO UE5`** 按钮，纯 C# 直接导出模块化 **GLB 2.0**（Body + 每件衣服 + 发片头发各自独立 `.glb` + PNG 贴图 + `ue_manifest.json`），自带地面 `root` 根骨、Genesis 2 骨架、烘焙好的定制脸型/身材基底以及 **Apple ARKit 52 面捕 Morph Targets**（含可开关的 8 通道眼球转动 `eyeLook*`）。
+4. **Blender → Unreal Engine 5 直导（支持游戏发片 + 电影级 Groom）**：
+   - 在 Blender 中调完形态键、雕刻与贴图后，点击 **`一键导出到 UE5`**，无损临时烘焙当前脸型/身材、自动贴合衣服、自动烘焙调色贴图，输出与 VaM 直导完全统一的模块化 UE5 资产包（默认 FBX，可选 GLB；头发支持 **游戏友好发片网格**、**Alembic Groom `.abc`** 或 **双模式同时导出**）。
+5. **UE 5.3–5.8 纯 Python 编辑器插件 `VaM2UE`（免 C++ 编译，开箱即用）**：
+   - 将 `ue_plugin/VaM2UE` 复制到任意 UE5 项目的 `Plugins/` 目录启用即可，点击 **`Tools → VaM2UE: Import VaM / Blender Character`** 选择 `ue_manifest.json`：
+     - 自动导入 Body 建立统一 `Skeleton`，依次导入模块化衣服与头发 `SkeletalMesh`；
+     - 自动程序化构建 7 套 **Master Materials**（皮肤 SSS / 通透眼角膜不发白 / 虹膜 / 遮罩睫毛 / 透明丝袜 / 发片）并创建绑定全部材质实例；
+     - 自动生成 **`BP_<角色名>` 组合蓝图**（`LeaderPoseComponent` 同步，支持游戏内换装/隐藏）与可选 Groom 绑定；
+     - 自动生成 **`IK_VaM_<角色名>`**（18 条 Genesis 2 标准重定向链）及 UE5 Mannequin 重定向器（若项目含小白人模板），并汇报 **ARKit 52 Live Link Face 面捕就绪度**。
 
-### Blender 5.1 → VaM（v2.0 新增：修改后无损导回）
-- **人脸/身体雕刻与形态键 → VaM 原生 Morph（`.vmi` + `.vmb`）**：支持在 Blender 雕刻模式、编辑模式或使用 Shape Keys 精修五官与身材（一键切换 T-Pose 对称雕刻、自动排除骨架姿态、自动平均 UV 接缝零裂缝、可选拆分 `_Head` 与 `_Body` 双滑条），直接生成 VaM 原生自定义 Morph，支持热更新反复迭代。
-- **纹理绘制（Texture Paint）/ 替换贴图 → VaM 原生 PNG**：毫秒级自动检测在 Blender 中绘制（即使未手动保存）、外部修改或替换的皮肤/妆容/眼球/睫毛/衣物贴图，自动写入 `Custom/Atom/Person/Textures/VaM2Blender/` 并应用到对应材质槽。
-- **材质调色同步 & 衣物头发自动贴合**：同步材质颜色微调，在 VaM 中应用 Morph 后自动执行 `SyncClothingAdjustments` / `SyncHairAdjustments`，衣物与头发自动贴合新脸型与身材，骨骼动画与物理模拟 100% 正常运行。
-- **100% 原生持久化**：在 VaM 中正常保存人物外观预设（Appearance Preset）或场景（Scene）后，即使后续不挂载本插件，所有雕刻形态与贴图修改依然完整保留！
+---
 
-详细安装与从零上手图文流程请参阅 [使用说明.md](使用说明.md)。
+### 目录结构
+- `vam_plugin/VaM2BlenderExporter.cs` — VaM 插件（v3.0 单文件 C#）
+- `blender_addon/vam_to_blender_importer/` — Blender 4.2–5.1 插件源码（打包为 `vam_to_blender_importer.zip`）
+- `ue_plugin/VaM2UE/` — UE 5.3–5.8 纯 Python 编辑器插件目录（复制到 `<UE项目>/Plugins/VaM2UE/`）
+- `docs/superpowers/specs/2026-12-01-vam2blender-ue-v3-design.md` — v3.0 架构设计文档
+
+详细安装与上手指南请参阅 [使用说明.md](使用说明.md)。

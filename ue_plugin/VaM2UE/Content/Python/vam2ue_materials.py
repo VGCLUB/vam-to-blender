@@ -272,7 +272,10 @@ def import_textures(manifest, bundle_dir, dest_tex_dir):
                 tex_asset.set_editor_property("srgb", False)
             else:
                 tex_asset.set_editor_property("srgb", True)
-            tex_asset.post_edit_change()
+            try:
+                tex_asset.modify()
+            except Exception:
+                pass
         except Exception as exc:
             unreal.log_warning(f"[VaM2UE] Texture settings warning ({asset_path}): {exc}")
         imported[tid] = tex_asset
@@ -369,5 +372,8 @@ def assign_materials_to_skeletal_mesh(skel_mesh, slot_names, mat_instances):
 
     if assigned > 0:
         skel_mesh.set_editor_property("materials", mats)
-        skel_mesh.post_edit_change()
+        try:
+            skel_mesh.modify()
+        except Exception:
+            pass
     return assigned
