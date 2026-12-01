@@ -639,7 +639,7 @@ def export_character_to_ue5(
         hair_mesh_objs = []
         hair_curve_objs = []
         for obj in context.scene.objects:
-            if obj == body or obj == arm or obj in tmp_col.objects:
+            if obj == body or obj == arm or obj.name in tmp_col.objects:
                 continue
             is_child = (obj.parent == arm) or (obj.parent == body)
             if not is_child:
