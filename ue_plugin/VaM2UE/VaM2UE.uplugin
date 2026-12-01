@@ -1,0 +1,22 @@
+{
+	"FileVersion": 3,
+	"Version": 3,
+	"VersionName": "3.0.0",
+	"FriendlyName": "VaM2UE Importer (v3.0)",
+	"Description": "Pure-Python Unreal Engine 5.3-5.8 importer for Virt-A-Mate & Blender v3.0 modular characters: auto-assembles SkeletalMeshes, ARKit 52 Morph Targets, production Skin/Eye/Hair/Cloth materials, Genesis 2 IK Rig & Retargeter, optional Groom, and modular BP_<Character> Blueprints.",
+	"Category": "Importers",
+	"CreatedBy": "VaM2Blender",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"CanContainContent": true,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"Plugins": [
+		{
+			"Name": "PythonScriptPlugin",
+			"Enabled": true
+		}
+	]
+}
