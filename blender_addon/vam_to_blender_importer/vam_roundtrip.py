@@ -22,6 +22,8 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
+from . import vam_core_math as vcm
+
 
 # =============================================================================
 # Genesis 2 Material -> VaM Region & Texture Slot Classification
@@ -600,26 +602,27 @@ def export_edits_to_vam(
 
     manifest_out = {
         "format": "VaM2Blender_Return",
-        "version": 2,
+        "version": 3,
         "editName": clean_edit_display,
         "editId": clean_edit_id,
         "characterName": char_name,
         "gender": gender,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "morphs": [],
-        "skinTextures": {},      # e.g. "faceDiffuseUrl": "Custom/Atom/Person/Textures/..."
-        "materialTextures": [],  # e.g. Irises, Eyelashes, Clothing custom texture overrides
-        "materialColors": [],    # e.g. modified material tint colors
+        "morphValueUpdates": [],  # v3.0: direct native VaM morph slider value updates
+        "morphs": [],             # residual freehand sculpt / custom Shape Key .vmi/.vmb
+        "skinTextures": {},       # e.g. "faceDiffuseUrl": "Custom/Atom/Person/Textures/..."
+        "materialTextures": [],   # e.g. Irises, Eyelashes, Clothing custom texture overrides
+        "materialColors": [],     # e.g. modified material tint colors
     }
 
     # -------------------------------------------------------------------------
-    # A. Export Sculpted Face / Body Morphs -> Native .vmi + .vmb
+    # A. Export Native VaM Slider Updates + Residual Sculpted Morphs (.vmi + .vmb)
     # -------------------------------------------------------------------------
     total_sculpt_verts = 0
     if export_sculpt:
         baseline_b64 = body.get("vam_baseline_verts_b64", "")
         if not baseline_b64:
-            raise ValueError("该 Body 缺少导入基线数据（请使用 VaM2Blender v2.0 重新导入人物后再雕刻）。")
+            raise ValueError("该 Body 缺少导入基线数据（请使用 VaM2Blender v2.0+ 重新导入人物后再雕刻）。")
         baseline_co = np.frombuffer(_decompress_bytes_b64(baseline_b64), dtype=np.float32).reshape((-1, 3))
         cur_co = _evaluate_rest_sculpted_coords(body)
         if cur_co.shape != baseline_co.shape:
@@ -628,7 +631,56 @@ def export_edits_to_vam(
                 "VaM 形态要求保持拓扑顶点数一致，请勿在 Blender 中使用细分应用/重构网格/增删顶点。"
             )
 
-        delta_b = cur_co - baseline_co  # Blender RH space (meters)
+        # v3.0 Smart Separation: detect mapped VaM morph sliders whose values changed,
+        # emit them as direct morphValueUpdates, and subtract their expected delta so
+        # ONLY freehand sculpts / custom Shape Keys become residual .vmi/.vmb morphs!
+        raw_cat = body.get("vam_morph_catalog_json", "")
+        catalog = []
+        if raw_cat:
+            try:
+                catalog = json.loads(raw_cat)
+            except Exception:
+                catalog = []
+
+        if catalog and body.data.shape_keys and len(body.data.shape_keys.key_blocks) > 0:
+            v_cnt = cur_co.shape[0]
+            basis_kb = body.data.shape_keys.reference_key or body.data.shape_keys.key_blocks[0]
+            basis_live = np.empty(v_cnt * 3, dtype=np.float32)
+            basis_kb.data.foreach_get("co", basis_live)
+            basis_live = basis_live.reshape((v_cnt, 3))
+
+            # Compare live Basis against original un-sculpted Basis (reconstructed from baseline_co & initial_values)
+            tmp_k = np.empty(v_cnt * 3, dtype=np.float32)
+            mapped_pairs_init = []
+            mapped_pairs_cur = []
+            for entry in catalog:
+                if entry.get("is_arkit"):
+                    continue
+                kb = body.data.shape_keys.key_blocks.get(entry.get("key_name", ""))
+                if kb is None:
+                    continue
+                kb.data.foreach_get("co", tmp_k)
+                delta_k = tmp_k.reshape((v_cnt, 3)) - basis_live
+                init_v = float(entry.get("initial_value", 0.0))
+                cur_v = float(kb.value)
+                mapped_pairs_init.append((delta_k, init_v))
+                mapped_pairs_cur.append((delta_k, cur_v))
+                if abs(cur_v - init_v) > 0.002:
+                    manifest_out["morphValueUpdates"].append({
+                        "uid": entry.get("uid", ""),
+                        "id": entry.get("id", ""),
+                        "displayName": entry.get("display_name", kb.name),
+                        "value": round(cur_v, 4),
+                    })
+
+            # Original Basis before any Basis sculpting = baseline_co - sum(init_v * delta_k)
+            orig_basis = baseline_co.copy()
+            for dk, iv in mapped_pairs_init:
+                if abs(iv) > 1e-6:
+                    orig_basis -= iv * dk
+            delta_b = vcm.compute_residual_sculpt_deltas(cur_co, orig_basis, mapped_pairs_cur)
+        else:
+            delta_b = cur_co - baseline_co  # Blender RH space (meters)
         # Exact inverse of unity_pt_to_blender(x_u, y_u, z_u) = (-x_u, -z_u, +y_u):
         # (dx_u, dy_u, dz_u) = (-dx_b, +dz_b, -dy_b)
         delta_u = np.empty_like(delta_b, dtype=np.float32)
@@ -761,6 +813,18 @@ def export_edits_to_vam(
         return rel_p
 
     if export_textures or export_colors:
+        # Auto-bake any live non-destructive Texture Studio adjustment nodes before scanning modified images
+        if export_textures:
+            try:
+                from . import vam_textures
+                for mat in body.data.materials:
+                    if mat is not None:
+                        for role_chk in ("diffuse", "decal"):
+                            if vam_textures.get_material_adjust_params(mat, role=role_chk) is not None:
+                                vam_textures.bake_material_adjust_to_image(mat, role=role_chk, sync_udim=True)
+            except Exception:
+                pass
+
         # 1) Body materials -> DAZCharacterTextureControl slots (Face/Torso/Limbs/Genitals) + Eye/Lash/Lip slots
         for mat in body.data.materials:
             if mat is None:
@@ -861,6 +925,7 @@ def export_edits_to_vam(
         "elapsed": time.perf_counter() - t0,
         "edit_id": clean_edit_id,
         "return_manifest": ret_manifest_path,
+        "native_slider_updates": len(manifest_out["morphValueUpdates"]),
         "morph_count": len(manifest_out["morphs"]),
         "sculpt_verts": total_sculpt_verts,
         "skin_tex_count": len(manifest_out["skinTextures"]),

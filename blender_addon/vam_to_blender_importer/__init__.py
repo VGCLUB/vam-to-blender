@@ -1,10 +1,10 @@
 bl_info = {
-    "name": "VaM to Blender Importer & Round-Trip (VaM2Blender)",
+    "name": "VaM to Blender & UE5 Suite (VaM2Blender v3.0)",
     "author": "VaM2Blender",
-    "version": (2, 0, 0),
-    "blender": (3, 6, 0),
+    "version": (3, 0, 0),
+    "blender": (4, 2, 0),
     "location": "File > Import > VaM Person Bundle (manifest.json) | View3D > Sidebar > VaM Import",
-    "description": "Two-way Virt-A-Mate <-> Blender 5.1 bridge: import Person bundles with full rig, Sim Hair & PBR materials, then export face/body sculpts (.vmi/.vmb morphs), painted textures & colors straight back to VaM.",
+    "description": "VaM <-> Blender 5.1 -> Unreal Engine 5 full character pipeline: VaM Morph Shape Keys & UI, Quick Texture Studio, Clothing Auto-Refit, lossless VaM round-trip, and modular UE5 export (FBX/GLB + ARKit 52 + Groom).",
     "category": "Import-Export",
 }
 
@@ -24,7 +24,11 @@ from bpy.props import (
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix, Vector
 
+from . import vam_core_math
+from . import vam_morphs
 from . import vam_roundtrip
+from . import vam_textures
+from . import vam_ue_export
 
 
 # =============================================================================
@@ -1648,6 +1652,7 @@ def import_vam_bundle(
 
     # 2. Import Meshes (Body, Clothing, Hair Meshes)
     imported_meshes = 0
+    imported_morphs = 0
     for m_meta in manifest.get("meshes", []):
         cat = m_meta.get("category", "clothing")
         if cat == "body":
@@ -1670,8 +1675,10 @@ def import_vam_bundle(
         )
         if obj is not None:
             imported_meshes += 1
+            obj["vam_category"] = cat
             if cat == "body":
                 vam_roundtrip.capture_body_roundtrip_metadata(obj, m_meta, bundle_dir, manifest)
+                imported_morphs = vam_morphs.import_body_morphs_v3(obj, bundle_dir, manifest)
 
     # 3. Import Sim Hair Strands
     imported_hairs = 0
@@ -1690,10 +1697,18 @@ def import_vam_bundle(
         if obj is not None:
             imported_hairs += 1
 
+    # 4. Auto-populate v3.0 Morph & Texture Studio sidebar panels
+    try:
+        vam_morphs.populate_scene_morph_list(bpy.context)
+        vam_textures.populate_scene_texture_slots(bpy.context)
+    except Exception:
+        pass
+
     return {
         "character": char_name,
         "bones": len(bones_meta),
         "meshes": imported_meshes,
+        "morphs": imported_morphs,
         "sim_hairs": imported_hairs,
         "materials": len(mat_builder.built_materials),
         "textures": len(mat_builder.loaded_images),
@@ -1785,7 +1800,7 @@ class IMPORT_OT_vam2blender(bpy.types.Operator, ImportHelper):
             self.report(
                 {"INFO"},
                 f"VaM 导入成功 [{stats['character']}]: "
-                f"{stats['bones']} 骨骼, {stats['meshes']} 网格, "
+                f"{stats['bones']} 骨骼, {stats['meshes']} 网格, {stats.get('morphs', 0)} 形态键, "
                 f"{stats['sim_hairs']} 动态头发, {stats['materials']} 材质",
             )
             return {"FINISHED"}
@@ -1905,7 +1920,7 @@ class EXPORT_OT_vam2blender_return(bpy.types.Operator):
             self.report(
                 {"INFO"},
                 f"已导回 VaM [{res['edit_id']}] ({res['elapsed']:.2f}s): "
-                f"{res['morph_count']} 个 Morph ({res['sculpt_verts']} 雕刻顶点), "
+                f"{res.get('native_slider_updates', 0)} 个原生滑条更新, {res['morph_count']} 个雕刻 Morph ({res['sculpt_verts']} 顶点), "
                 f"{res['saved_pngs']} 张贴图, {res['color_count']} 项调色 — 请在 VaM 插件点「IMPORT EDITS FROM BLENDER」一键应用！",
             )
             return {"FINISHED"}
@@ -1917,7 +1932,7 @@ class EXPORT_OT_vam2blender_return(bpy.types.Operator):
 
 
 class VIEW3D_PT_vam2blender(bpy.types.Panel):
-    bl_label = "VaM2Blender 双向工具 (v2.0)"
+    bl_label = "VaM2Blender & UE5 工具 (v3.0)"
     bl_idname = "VIEW3D_PT_vam2blender"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -1926,27 +1941,33 @@ class VIEW3D_PT_vam2blender(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         box_in = layout.box()
-        box_in.label(text="1. 从 VaM 导入人物", icon="IMPORT")
+        box_in.label(text="1. 从 VaM 导入人物 (v2/v3)", icon="IMPORT")
         box_in.operator(IMPORT_OT_vam2blender.bl_idname, text="选择 manifest.json 导入人物", icon="FILE_FOLDER")
 
         body = vam_roundtrip.find_vam_body_object(context)
         box_edit = layout.box()
-        box_edit.label(text="2. 雕刻与贴图修改辅助", icon="SCULPTMODE_HLT")
+        box_edit.label(text="2. 姿态与雕刻辅助", icon="SCULPTMODE_HLT")
         col_e = box_edit.column(align=True)
         col_e.enabled = body is not None
         col_e.operator(VAM_OT_toggle_rest_pose.bl_idname, icon="ARMATURE_DATA")
         col_e.operator(VAM_OT_reset_body_sculpt.bl_idname, icon="LOOP_BACK")
 
         box_out = layout.box()
-        box_out.label(text="3. 导回 VaM (形态 + 贴图 + 调色)", icon="EXPORT")
+        box_out.label(text="3. 导回 VaM (滑条 + 雕刻 + 贴图)", icon="EXPORT")
         col_o = box_out.column(align=True)
         col_o.enabled = body is not None
-        col_o.operator(EXPORT_OT_vam2blender_return.bl_idname, text="一键导回 VaM (生成 Morph & 贴图)", icon="CHECKMARK")
+        col_o.operator(EXPORT_OT_vam2blender_return.bl_idname, text="一键导回 VaM (原生滑条 & 贴图)", icon="CHECKMARK")
+
+        box_ue = layout.box()
+        box_ue.label(text="4. 导出到 Unreal Engine 5", icon="OUTLINER_OB_ARMATURE")
+        col_u = box_ue.column(align=True)
+        col_u.enabled = body is not None
+        col_u.operator(vam_ue_export.EXPORT_OT_vam_to_ue5.bl_idname, text="一键导出到 UE5 (模块化 + ARKit 52)", icon="EXPORT")
         if body is not None:
             cname = body.get("vam_character_name", body.name)
-            box_out.label(text=f"当前角色: {cname} ({body.get('vam_gender', 'female')})")
+            box_ue.label(text=f"当前角色: {cname} ({body.get('vam_gender', 'female')})")
         else:
-            box_out.label(text="提示: 请先导入 VaM 人物再进行修改导回")
+            box_ue.label(text="提示: 请先导入 VaM 人物再编辑/导出")
 
 
 def menu_func_import(self, context):
@@ -1965,11 +1986,17 @@ CLASSES = (
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    vam_morphs.register()
+    vam_textures.register()
+    vam_ue_export.register()
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
 
 
 def unregister():
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+    vam_ue_export.unregister()
+    vam_textures.unregister()
+    vam_morphs.unregister()
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
 
