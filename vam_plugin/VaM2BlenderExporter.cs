@@ -16,26 +16,34 @@ using GPUTools.Cloth.Scripts.Types;
 namespace VaM2Blender
 {
     /// <summary>
-    /// VaM2BlenderExporter v2.0 - Full Two-Way Bridge between Virt-A-Mate and Blender 5.1.
+    /// VaM2BlenderExporter v3.0 - Unified Bridge: Virt-A-Mate <-> Blender 5.1 -> Unreal Engine 5.
     ///
-    /// Export (VaM -> Blender):
-    ///   Exports Person skeleton (rest + current pose), quad body mesh + exact UV-to-Base round-trip map,
-    ///   bone weights, active clothing (transferred weights & cloth-sim snapshot), mesh & GPUTools Sim Hair,
-    ///   materials, and lossless PNG textures.
+    /// Export to Blender (VaM -> Blender v3):
+    ///   Exports Person skeleton (rest + current pose), quad body mesh + UV-to-Base round-trip map,
+    ///   sparse pure-vertex Morphs + ARKit 52 facial targets (.v2bmk), bone weights, active clothing,
+    ///   mesh & GPUTools Sim Hair, materials, and lossless PNG textures.
     ///
-    /// Import Back (Blender -> VaM):
-    ///   Imports sculpted face/body morphs (.vmi/.vmb), Texture-Painted / replaced skin, eye, and clothing
-    ///   PNG textures, and modified material tint colors straight back into VaM with cloth/hair auto-refit
-    ///   and 100% native Appearance/Scene save persistence.
+    /// Direct Export to Unreal Engine 5 (VaM -> UE5):
+    ///   Writes modular glTF 2.0 Binary (.glb) assets (Body + per-item Clothing + Game-Ready Hair Cards)
+    ///   sharing a floor-aligned root + Genesis 2 skeleton, Baked-Identity base mesh, ARKit 52 Morph Targets
+    ///   (incl. optional eyeball pivot gaze morphs), PNG textures, and unified ue_manifest.json.
+    ///
+    /// Import Back (Blender -> VaM v3):
+    ///   Applies native VaM morph slider updates (morphValueUpdates), residual sculpted face/body morphs
+    ///   (.vmi/.vmb), Texture-Painted / adjusted PNG textures, and material colors with cloth/hair auto-refit.
     /// </summary>
     public class VaM2BlenderExporter : MVRScript
     {
         private const string EXPORT_ROOT = "Saves/PluginData/VaM2Blender";
         private const string RETURN_ROOT = "Saves/PluginData/VaM2Blender_Return";
+        private const string UE_EXPORT_ROOT = "Saves/PluginData/VaM2UE";
 
-        // Export UI Storables (VaM -> Blender)
+        // Export UI Storables (VaM -> Blender v3)
         private JSONStorableString exportNameJSON;
         private JSONStorableBool exportBodyJSON;
+        private JSONStorableBool exportMorphsJSON;
+        private JSONStorableStringChooser morphPresetJSON;
+        private JSONStorableString morphKeywordFilterJSON;
         private JSONStorableBool exportClothingJSON;
         private JSONStorableBool exportHairJSON;
         private JSONStorableBool exportTexturesJSON;
@@ -44,6 +52,11 @@ namespace VaM2Blender
         private JSONStorableBool centerAtOriginJSON;
         private JSONStorableFloat maxTextureSizeJSON;
         private JSONStorableString statusTextJSON;
+
+        // Direct UE5 Export UI Storables (VaM -> UE5)
+        private JSONStorableBool ueIncludeArkit52JSON;
+        private JSONStorableBool ueBakeEyeLookMorphsJSON;
+        private JSONStorableBool ueIncludeBodyFaceMorphsJSON;
 
         // Round-Trip Import UI Storables (Blender -> VaM)
         private JSONStorableStringChooser returnPackageJSON;
@@ -143,6 +156,23 @@ namespace VaM2Blender
                 exportBodyJSON = new JSONStorableBool("ExportBodyAndSkeleton", true);
                 RegisterBool(exportBodyJSON);
 
+                exportMorphsJSON = new JSONStorableBool("ExportMorphsToBlender", true);
+                RegisterBool(exportMorphsJSON);
+
+                List<string> presetChoices = new List<string>
+                {
+                    "Active + Core Face/Body + ARKit 52",
+                    "Active Only",
+                    "Active + ARKit 52 Only",
+                    "Core Face & Body Pack",
+                    "All Pure-Vertex Visible (Max 600)"
+                };
+                morphPresetJSON = new JSONStorableStringChooser("MorphExportPreset", presetChoices, presetChoices[0], "Morph Export Preset");
+                RegisterStringChooser(morphPresetJSON);
+
+                morphKeywordFilterJSON = new JSONStorableString("MorphKeywordFilter", "");
+                RegisterString(morphKeywordFilterJSON);
+
                 exportClothingJSON = new JSONStorableBool("ExportClothing", true);
                 RegisterBool(exportClothingJSON);
 
@@ -164,8 +194,20 @@ namespace VaM2Blender
                 maxTextureSizeJSON = new JSONStorableFloat("MaxTextureSize", 4096f, 512f, 4096f, true, true);
                 RegisterFloat(maxTextureSizeJSON);
 
+                ueIncludeArkit52JSON = new JSONStorableBool("UE_IncludeARKit52", true);
+                RegisterBool(ueIncludeArkit52JSON);
+
+                ueBakeEyeLookMorphsJSON = new JSONStorableBool("UE_BakeEyeLookMorphs", true);
+                RegisterBool(ueBakeEyeLookMorphsJSON);
+
+                ueIncludeBodyFaceMorphsJSON = new JSONStorableBool("UE_IncludeExtraBodyFaceMorphs", false);
+                RegisterBool(ueIncludeBodyFaceMorphsJSON);
+
                 JSONStorableAction exportAction = new JSONStorableAction("ExportNow", OnExportButtonClicked);
                 RegisterAction(exportAction);
+
+                JSONStorableAction exportUEAction = new JSONStorableAction("ExportToUENow", OnExportUEButtonClicked);
+                RegisterAction(exportUEAction);
 
                 // Round-trip import controls (Blender -> VaM)
                 returnPackageJSON = new JSONStorableStringChooser("ReturnPackage", new List<string>(), "", "Blender Return Package");
@@ -191,18 +233,18 @@ namespace VaM2Blender
 
                 statusTextJSON = new JSONStorableString(
                     "Status",
-                    "VaM2Blender v2.0 Ready (Two-Way Bridge).\n"
-                    + "- Left column: Export Person -> Blender 5.1\n"
-                    + "- Right column: Import Edited Morphs & Textures <- Blender 5.1"
+                    "VaM2Blender & UE v3.0 Ready.\n"
+                    + "- Left column: Export -> Blender v3 (with Morphs) OR Direct -> UE5 (Modular GLB + ARKit 52)\n"
+                    + "- Right column: Import Edited Morphs & Textures <- Blender v3"
                 );
 
                 // =============================================================
-                // Left Column: Export to Blender (VaM -> Blender)
+                // Left Column: Export to Blender v3 & Direct to UE5
                 // =============================================================
                 UIDynamicTextField nameField = CreateTextField(exportNameJSON, false);
                 if (nameField != null)
                 {
-                    nameField.height = 70f;
+                    nameField.height = 60f;
                 }
 
                 UIDynamicButton resetNameBtn = CreateButton("Use Atom Name + Timestamp", false);
@@ -217,6 +259,17 @@ namespace VaM2Blender
                 }
 
                 CreateToggle(exportBodyJSON, false);
+                CreateToggle(exportMorphsJSON, false);
+                UIDynamicPopup presetPopup = CreateScrollablePopup(morphPresetJSON, false);
+                if (presetPopup != null)
+                {
+                    presetPopup.popupPanelHeight = 220f;
+                }
+                UIDynamicTextField kwField = CreateTextField(morphKeywordFilterJSON, false);
+                if (kwField != null)
+                {
+                    kwField.height = 55f;
+                }
                 CreateToggle(exportClothingJSON, false);
                 CreateToggle(exportHairJSON, false);
                 CreateToggle(exportTexturesJSON, false);
@@ -225,13 +278,26 @@ namespace VaM2Blender
                 CreateToggle(exportHiddenMaterialsJSON, false);
                 CreateSlider(maxTextureSizeJSON, false);
 
-                UIDynamicButton exportBtn = CreateButton("EXPORT PERSON TO BLENDER", false);
+                UIDynamicButton exportBtn = CreateButton("EXPORT PERSON TO BLENDER (v3)", false);
                 if (exportBtn != null)
                 {
-                    exportBtn.height = 66f;
+                    exportBtn.height = 64f;
                     exportBtn.buttonColor = new Color(0.22f, 0.72f, 0.36f);
                     exportBtn.textColor = Color.white;
                     exportBtn.button.onClick.AddListener(OnExportButtonClicked);
+                }
+
+                CreateToggle(ueIncludeArkit52JSON, false);
+                CreateToggle(ueBakeEyeLookMorphsJSON, false);
+                CreateToggle(ueIncludeBodyFaceMorphsJSON, false);
+
+                UIDynamicButton exportUEBtn = CreateButton("EXPORT PERSON DIRECTLY TO UE5", false);
+                if (exportUEBtn != null)
+                {
+                    exportUEBtn.height = 64f;
+                    exportUEBtn.buttonColor = new Color(0.42f, 0.28f, 0.85f);
+                    exportUEBtn.textColor = Color.white;
+                    exportUEBtn.button.onClick.AddListener(OnExportUEButtonClicked);
                 }
 
                 // =============================================================
@@ -286,6 +352,16 @@ namespace VaM2Blender
                 return;
             }
             StartCoroutine(ExportPersonCoroutine());
+        }
+
+        private void OnExportUEButtonClicked()
+        {
+            if (isExporting || isImporting)
+            {
+                SetStatus("Another export/import operation is running, please wait...");
+                return;
+            }
+            StartCoroutine(ExportPersonToUECoroutine());
         }
 
         private void OnImportButtonClicked()
@@ -380,7 +456,7 @@ namespace VaM2Blender
 
             JSONClass manifest = new JSONClass();
             manifest["format"] = "VaM2Blender";
-            manifest["version"].AsInt = 2;
+            manifest["version"].AsInt = 3;
             manifest["characterName"] = atom.uid;
             manifest["characterDisplayName"] = selectedChar.displayName ?? "";
             manifest["gender"] = dcs.gender.ToString();
@@ -460,6 +536,15 @@ namespace VaM2Blender
                     SuperController.LogError("VaM2Blender body export error: " + ex);
                     log.AppendLine("Body error: " + ex.Message);
                 }
+            }
+            yield return null;
+
+            // 2b. Export Pure-Vertex Body Morphs + ARKit 52 (v3.0 V2BK)
+            if (exportBodyJSON.val && exportMorphsJSON.val)
+            {
+                SetStatus("2b/5 Exporting VaM morphs & ARKit 52 targets (.v2bmk)...");
+                yield return null;
+                yield return StartCoroutine(ExportBodyMorphsV2BKCoroutine(dcs, skin, meshDir, manifest, log));
             }
             yield return null;
 
@@ -2662,12 +2747,45 @@ namespace VaM2Blender
             DAZMorphBank morphBank = dcs.morphBank1;
 
             int appliedMorphs = 0;
+            int updatedNativeMorphs = 0;
             int appliedSkinTex = 0;
             int appliedMatTex = 0;
             int appliedColors = 0;
 
             // -----------------------------------------------------------------
-            // 1. Import Sculpted Face / Body Morphs (.vmi + .vmb)
+            // 1a. Apply Direct VaM Morph Slider Updates from Blender v3.0
+            // -----------------------------------------------------------------
+            if (importMorphsJSON.val && morphBank != null && rootNode["morphValueUpdates"] != null)
+            {
+                JSONArray updArr = rootNode["morphValueUpdates"].AsArray;
+                if (updArr != null && updArr.Count > 0)
+                {
+                    SetStatus("1/4 Updating " + updArr.Count + " native VaM morph slider(s) from Blender...");
+                    yield return null;
+
+                    for (int i = 0; i < updArr.Count; i++)
+                    {
+                        JSONNode un = updArr[i];
+                        if (un == null) continue;
+                        string mUid = un["uid"] != null ? un["uid"].Value : "";
+                        string mId = un["id"] != null ? un["id"].Value : "";
+                        float mVal = un["value"] != null ? un["value"].AsFloat : 0f;
+
+                        DAZMorph dm = null;
+                        if (!string.IsNullOrEmpty(mUid)) dm = morphBank.GetMorphByUid(mUid);
+                        if (dm == null && !string.IsNullOrEmpty(mId)) dm = morphBank.GetMorph(mId);
+                        if (dm != null)
+                        {
+                            dm.morphValueAdjustLimits = mVal;
+                            updatedNativeMorphs++;
+                            log.AppendLine("  Slider [" + dm.displayName + "] -> " + mVal.ToString("F3"));
+                        }
+                    }
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // 1b. Import Residual Sculpted Face / Body Morphs (.vmi + .vmb)
             // -----------------------------------------------------------------
             if (importMorphsJSON.val && morphBank != null && rootNode["morphs"] != null)
             {
@@ -2694,36 +2812,36 @@ namespace VaM2Blender
                             log.AppendLine("Morph error: " + ex.Message);
                         }
                     }
+                }
+            }
 
-                    if (appliedMorphs > 0)
+            if (appliedMorphs > 0 || updatedNativeMorphs > 0)
+            {
+                try
+                {
+                    morphBank.RebuildAllLookups();
+                    morphBank.ApplyMorphsImmediate();
+
+                    if (dazMesh != null)
                     {
-                        try
-                        {
-                            morphBank.RebuildAllLookups();
-                            morphBank.ApplyMorphsImmediate();
-
-                            if (dazMesh != null)
-                            {
-                                dazMesh.RecalculateMorphedMeshNormals(true);
-                                dazMesh.RecalculateMorphedMeshTangents(true);
-                            }
-
-                            if (dcs.morphsControlUI != null)
-                            {
-                                dcs.morphsControlUI.ResyncMorphs();
-                                dcs.morphsControlUI.ForceCategoryRefresh();
-                            }
-                            if (dcs.morphsControlUIAlt != null)
-                            {
-                                dcs.morphsControlUIAlt.ResyncMorphs();
-                                dcs.morphsControlUIAlt.ForceCategoryRefresh();
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            log.AppendLine("Morph UI sync warning: " + ex.Message);
-                        }
+                        dazMesh.RecalculateMorphedMeshNormals(true);
+                        dazMesh.RecalculateMorphedMeshTangents(true);
                     }
+
+                    if (dcs.morphsControlUI != null)
+                    {
+                        dcs.morphsControlUI.ResyncMorphs();
+                        dcs.morphsControlUI.ForceCategoryRefresh();
+                    }
+                    if (dcs.morphsControlUIAlt != null)
+                    {
+                        dcs.morphsControlUIAlt.ResyncMorphs();
+                        dcs.morphsControlUIAlt.ForceCategoryRefresh();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    log.AppendLine("Morph UI sync warning: " + ex.Message);
                 }
             }
             yield return null;
@@ -2844,7 +2962,7 @@ namespace VaM2Blender
             // -----------------------------------------------------------------
             // 4. Auto-Refit Clothing & Hair to Updated Sculpted Body/Face
             // -----------------------------------------------------------------
-            if (syncClothesHairJSON.val && appliedMorphs > 0)
+            if (syncClothesHairJSON.val && (appliedMorphs > 0 || updatedNativeMorphs > 0))
             {
                 SetStatus("4/4 Refitting clothing & hair to sculpted mesh...");
                 yield return null;
@@ -2863,7 +2981,8 @@ namespace VaM2Blender
             string summary = "IMPORT FROM BLENDER COMPLETE!\n"
                 + "Package: " + pkgName + "\n\n"
                 + "Applied:\n"
-                + "- Sculpt Morphs: " + appliedMorphs + "\n"
+                + "- Native VaM Sliders Updated: " + updatedNativeMorphs + "\n"
+                + "- Residual Sculpt Morphs: " + appliedMorphs + "\n"
                 + "- Skin Textures: " + appliedSkinTex + "\n"
                 + "- Material Textures: " + appliedMatTex + "\n"
                 + "- Material Colors: " + appliedColors + "\n\n"
@@ -3265,6 +3384,1769 @@ namespace VaM2Blender
         {
             if (string.IsNullOrEmpty(p)) return "";
             return p.Replace('\\', '/').Trim();
+        }
+
+        // =====================================================================
+        // v3.0: Pure-Vertex Morph Export (V2BK) + ARKit 52 Synthesis
+        // =====================================================================
+
+        private struct ArkitRule
+        {
+            public string ArkitName;
+            public string[] Candidates;
+            public float Weight;
+            public int SideSplit; // 0 = full, 1 = Left (-X in Unity), -1 = Right (+X in Unity)
+
+            public ArkitRule(string arkitName, string[] candidates, float weight, int sideSplit)
+            {
+                ArkitName = arkitName;
+                Candidates = candidates;
+                Weight = weight;
+                SideSplit = sideSplit;
+            }
+        }
+
+        private static readonly ArkitRule[] ARKIT_RULES = new ArkitRule[]
+        {
+            new ArkitRule("eyeBlinkLeft", new string[] { "eyes closed left", "eye closed left", "eyeblinkleft", "blink left" }, 1f, 0),
+            new ArkitRule("eyeBlinkLeft", new string[] { "eyes closed", "eye closed", "blink" }, 1f, 1),
+            new ArkitRule("eyeBlinkRight", new string[] { "eyes closed right", "eye closed right", "eyeblinkright", "blink right" }, 1f, 0),
+            new ArkitRule("eyeBlinkRight", new string[] { "eyes closed", "eye closed", "blink" }, 1f, -1),
+            new ArkitRule("eyeSquintLeft", new string[] { "eyes squint left", "eye squint left", "eyesquintleft" }, 1f, 0),
+            new ArkitRule("eyeSquintLeft", new string[] { "eyes squint", "eye squint", "squint" }, 1f, 1),
+            new ArkitRule("eyeSquintRight", new string[] { "eyes squint right", "eye squint right", "eyesquintright" }, 1f, 0),
+            new ArkitRule("eyeSquintRight", new string[] { "eyes squint", "eye squint", "squint" }, 1f, -1),
+            new ArkitRule("eyeWideLeft", new string[] { "eyes wide left", "eye wide left", "eyewideleft" }, 1f, 0),
+            new ArkitRule("eyeWideLeft", new string[] { "eyes wide", "eye wide", "eyes open wide", "eyelids upper up" }, 1f, 1),
+            new ArkitRule("eyeWideRight", new string[] { "eyes wide right", "eye wide right", "eyewideright" }, 1f, 0),
+            new ArkitRule("eyeWideRight", new string[] { "eyes wide", "eye wide", "eyes open wide", "eyelids upper up" }, 1f, -1),
+            new ArkitRule("jawForward", new string[] { "jaw forward", "jaw out", "jawforward" }, 1f, 0),
+            new ArkitRule("jawLeft", new string[] { "jaw left", "jaw side left", "jawleft" }, 1f, 0),
+            new ArkitRule("jawLeft", new string[] { "jaw side-side", "jaw side" }, 1f, 0),
+            new ArkitRule("jawRight", new string[] { "jaw right", "jaw side right", "jawright" }, 1f, 0),
+            new ArkitRule("jawRight", new string[] { "jaw side-side", "jaw side" }, -1f, 0),
+            new ArkitRule("jawOpen", new string[] { "mouth open", "jaw open", "jawopen", "mouth open wide" }, 1f, 0),
+            new ArkitRule("mouthClose", new string[] { "mouth close", "mouth closed", "lips closed", "mouthclose" }, 1f, 0),
+            new ArkitRule("mouthFunnel", new string[] { "mouth funnel", "mouth o", "lips o", "viseme o", "mouthfunnel", "mouth narrow" }, 1f, 0),
+            new ArkitRule("mouthPucker", new string[] { "lips pucker", "mouth pucker", "kiss", "lips kiss", "mouthpucker", "viseme uw" }, 1f, 0),
+            new ArkitRule("mouthLeft", new string[] { "mouth left", "mouth side left", "mouthleft" }, 1f, 0),
+            new ArkitRule("mouthLeft", new string[] { "mouth side-side", "mouth side" }, 1f, 0),
+            new ArkitRule("mouthRight", new string[] { "mouth right", "mouth side right", "mouthright" }, 1f, 0),
+            new ArkitRule("mouthRight", new string[] { "mouth side-side", "mouth side" }, -1f, 0),
+            new ArkitRule("mouthSmileLeft", new string[] { "mouth smile left", "smile left", "mouthsmileleft" }, 1f, 0),
+            new ArkitRule("mouthSmileLeft", new string[] { "mouth smile", "mouth smile open", "mouth smile simple", "smile" }, 1f, 1),
+            new ArkitRule("mouthSmileRight", new string[] { "mouth smile right", "smile right", "mouthsmileright" }, 1f, 0),
+            new ArkitRule("mouthSmileRight", new string[] { "mouth smile", "mouth smile open", "mouth smile simple", "smile" }, 1f, -1),
+            new ArkitRule("mouthFrownLeft", new string[] { "mouth frown left", "frown left", "mouthfrownleft" }, 1f, 0),
+            new ArkitRule("mouthFrownLeft", new string[] { "mouth frown", "frown" }, 1f, 1),
+            new ArkitRule("mouthFrownRight", new string[] { "mouth frown right", "frown right", "mouthfrownright" }, 1f, 0),
+            new ArkitRule("mouthFrownRight", new string[] { "mouth frown", "frown" }, 1f, -1),
+            new ArkitRule("mouthDimpleLeft", new string[] { "mouth dimple left", "mouthdimpleleft", "cheek dimple left" }, 1f, 0),
+            new ArkitRule("mouthDimpleLeft", new string[] { "mouth dimple", "mouth corner back", "mouth narrow" }, 0.65f, 1),
+            new ArkitRule("mouthDimpleRight", new string[] { "mouth dimple right", "mouthdimpleright", "cheek dimple right" }, 1f, 0),
+            new ArkitRule("mouthDimpleRight", new string[] { "mouth dimple", "mouth corner back", "mouth narrow" }, 0.65f, -1),
+            new ArkitRule("mouthStretchLeft", new string[] { "mouth stretch left", "mouthstretchleft" }, 1f, 0),
+            new ArkitRule("mouthStretchLeft", new string[] { "mouth stretch", "mouth wide", "viseme ee", "mouth grin" }, 0.85f, 1),
+            new ArkitRule("mouthStretchRight", new string[] { "mouth stretch right", "mouthstretchright" }, 1f, 0),
+            new ArkitRule("mouthStretchRight", new string[] { "mouth stretch", "mouth wide", "viseme ee", "mouth grin" }, 0.85f, -1),
+            new ArkitRule("mouthRollLower", new string[] { "mouth roll lower", "lip lower in", "mouthrolllower", "lips lower roll" }, 1f, 0),
+            new ArkitRule("mouthRollUpper", new string[] { "mouth roll upper", "lip upper in", "mouthrollupper", "lips upper roll" }, 1f, 0),
+            new ArkitRule("mouthShrugLower", new string[] { "mouth shrug lower", "lip lower up", "mouthshruglower", "chin up" }, 1f, 0),
+            new ArkitRule("mouthShrugUpper", new string[] { "mouth shrug upper", "lip upper up", "mouthshrugupper" }, 1f, 0),
+            new ArkitRule("mouthPressLeft", new string[] { "mouth press left", "mouthpressleft" }, 1f, 0),
+            new ArkitRule("mouthPressLeft", new string[] { "mouth press", "lips press", "mouth purse" }, 0.85f, 1),
+            new ArkitRule("mouthPressRight", new string[] { "mouth press right", "mouthpressright" }, 1f, 0),
+            new ArkitRule("mouthPressRight", new string[] { "mouth press", "lips press", "mouth purse" }, 0.85f, -1),
+            new ArkitRule("mouthLowerDownLeft", new string[] { "lip lower down left", "mouth lower down left", "mouthlowerdownleft" }, 1f, 0),
+            new ArkitRule("mouthLowerDownLeft", new string[] { "lip lower down", "mouth lower down", "lips lower down" }, 1f, 1),
+            new ArkitRule("mouthLowerDownRight", new string[] { "lip lower down right", "mouth lower down right", "mouthlowerdownright" }, 1f, 0),
+            new ArkitRule("mouthLowerDownRight", new string[] { "lip lower down", "mouth lower down", "lips lower down" }, 1f, -1),
+            new ArkitRule("mouthUpperUpLeft", new string[] { "lip upper up left", "mouth upper up left", "mouthupperupleft" }, 1f, 0),
+            new ArkitRule("mouthUpperUpLeft", new string[] { "lip upper up", "mouth upper up", "lips upper up", "mouth snarl" }, 1f, 1),
+            new ArkitRule("mouthUpperUpRight", new string[] { "lip upper up right", "mouth upper up right", "mouthupperupright" }, 1f, 0),
+            new ArkitRule("mouthUpperUpRight", new string[] { "lip upper up", "mouth upper up", "lips upper up", "mouth snarl" }, 1f, -1),
+            new ArkitRule("browDownLeft", new string[] { "brow down left", "browdownleft", "brow inner down left" }, 1f, 0),
+            new ArkitRule("browDownLeft", new string[] { "brow down", "brow furrow", "brows down" }, 1f, 1),
+            new ArkitRule("browDownRight", new string[] { "brow down right", "browdownright", "brow inner down right" }, 1f, 0),
+            new ArkitRule("browDownRight", new string[] { "brow down", "brow furrow", "brows down" }, 1f, -1),
+            new ArkitRule("browInnerUp", new string[] { "brow inner up", "browinnerup", "brows inner up", "brow up", "brows up" }, 1f, 0),
+            new ArkitRule("browOuterUpLeft", new string[] { "brow outer up left", "browouterupleft", "brow up left" }, 1f, 0),
+            new ArkitRule("browOuterUpLeft", new string[] { "brow outer up", "brow up", "brows up" }, 1f, 1),
+            new ArkitRule("browOuterUpRight", new string[] { "brow outer up right", "browouterupright", "brow up right" }, 1f, 0),
+            new ArkitRule("browOuterUpRight", new string[] { "brow outer up", "brow up", "brows up" }, 1f, -1),
+            new ArkitRule("cheekPuff", new string[] { "cheeks balloon", "cheek puff", "cheekpuff", "cheeks puff", "cheeks inflate" }, 1f, 0),
+            new ArkitRule("cheekSquintLeft", new string[] { "cheek squint left", "cheeksquintleft", "cheek flex left" }, 1f, 0),
+            new ArkitRule("cheekSquintLeft", new string[] { "cheek squint", "cheeks flex", "cheek up" }, 1f, 1),
+            new ArkitRule("cheekSquintRight", new string[] { "cheek squint right", "cheeksquintright", "cheek flex right" }, 1f, 0),
+            new ArkitRule("cheekSquintRight", new string[] { "cheek squint", "cheeks flex", "cheek up" }, 1f, -1),
+            new ArkitRule("noseSneerLeft", new string[] { "nose sneer left", "nosesneerleft", "nose wrinkle left" }, 1f, 0),
+            new ArkitRule("noseSneerLeft", new string[] { "nose wrinkle", "nose sneer", "snarl" }, 1f, 1),
+            new ArkitRule("noseSneerRight", new string[] { "nose sneer right", "nosesneerright", "nose wrinkle right" }, 1f, 0),
+            new ArkitRule("noseSneerRight", new string[] { "nose wrinkle", "nose sneer", "snarl" }, 1f, -1),
+            new ArkitRule("tongueOut", new string[] { "tongue out", "tongueout", "tongue extend", "tongue in-out" }, 1f, 0)
+        };
+
+        private static readonly string[] CORE_FACE_KEYWORDS = new string[]
+        {
+            "nose", "nostril", "eye size", "eye width", "eye height", "eye depth", "eye angle", "eyelid",
+            "brow", "cheek", "jaw", "chin", "lip", "mouth width", "mouth size", "mouth height", "face",
+            "ear ", "ears", "head width", "head length", "forehead", "temple"
+        };
+
+        private static readonly string[] CORE_BODY_KEYWORDS = new string[]
+        {
+            "breast", "cleavage", "nipple", "waist", "hip", "glute", "thigh", "calf", "calves",
+            "shoulder", "arm", "torso", "stomach", "abdomen", "navel", "neck", "rib", "pear", "hourglass",
+            "emaciated", "fitness", "heavy", "thin", "voluptuous", "toned", "muscular"
+        };
+
+        private static readonly string[] BONE_OR_ERC_EXCLUDED_NAMES = new string[]
+        {
+            "height", "body scale", "head size", "head propagate", "eyes size", "eye scale",
+            "hand size", "foot size", "feet size", "arm length", "leg length", "neck length", "torso length"
+        };
+
+        private static bool IsPureVertexMorph(DAZMorph dm)
+        {
+            if (dm == null) return false;
+            if (dm.isPoseControl) return false;
+            if (dm.formulas != null && dm.formulas.Length > 0)
+            {
+                // Exclude bone-moving or compound ERC driver morphs so skeleton pivots and Basis never desync
+                return false;
+            }
+            string lowName = ((dm.displayName ?? dm.morphName) ?? "").Trim().ToLowerInvariant();
+            for (int i = 0; i < BONE_OR_ERC_EXCLUDED_NAMES.Length; i++)
+            {
+                if (lowName == BONE_OR_ERC_EXCLUDED_NAMES[i] || lowName.Contains("propagate scale"))
+                    return false;
+            }
+            return true;
+        }
+
+        private static string ClassifyMorphCategory(DAZMorph dm)
+        {
+            string reg = (dm.region ?? "").ToLowerInvariant();
+            string grp = (dm.group ?? "").ToLowerInvariant();
+            string nm = ((dm.displayName ?? dm.morphName) ?? "").ToLowerInvariant();
+            if (reg.Contains("expression") || grp.Contains("expression") || grp.Contains("pose") || nm.Contains("smile") || nm.Contains("frown") || nm.Contains("blink") || nm.Contains("viseme"))
+                return "expression";
+            if (reg.Contains("head") || reg.Contains("face") || grp.Contains("head") || grp.Contains("face") || grp.Contains("eye") || grp.Contains("nose") || grp.Contains("mouth") || grp.Contains("lip"))
+                return "face";
+            return "body";
+        }
+
+        private static bool MatchesAnyKeyword(string textLower, string[] keywords)
+        {
+            if (string.IsNullOrEmpty(textLower) || keywords == null) return false;
+            for (int i = 0; i < keywords.Length; i++)
+            {
+                if (!string.IsNullOrEmpty(keywords[i]) && textLower.Contains(keywords[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        private static float Smoothstep(float edge0, float edge1, float x)
+        {
+            float t = Mathf.Clamp01((x - edge0) / (edge1 - edge0));
+            return t * t * (3f - 2f * t);
+        }
+
+        private class ExportedMorphRecord
+        {
+            public string Id;
+            public string Uid;
+            public string DisplayName;
+            public string Region;
+            public string Group;
+            public string Category;
+            public float Min;
+            public float Max;
+            public float Value;
+            public bool IsArkit;
+            public List<DAZMorphVertex> Deltas;
+        }
+
+        private Dictionary<string, DAZMorph> BuildMorphNameLookup(DAZMorphBank morphBank)
+        {
+            Dictionary<string, DAZMorph> map = new Dictionary<string, DAZMorph>(StringComparer.OrdinalIgnoreCase);
+            if (morphBank == null || morphBank.morphs == null) return map;
+            for (int i = 0; i < morphBank.morphs.Count; i++)
+            {
+                DAZMorph dm = morphBank.morphs[i];
+                if (dm == null) continue;
+                if (!string.IsNullOrEmpty(dm.displayName) && !map.ContainsKey(dm.displayName.Trim()))
+                    map[dm.displayName.Trim()] = dm;
+                if (!string.IsNullOrEmpty(dm.morphName) && !map.ContainsKey(dm.morphName.Trim()))
+                    map[dm.morphName.Trim()] = dm;
+            }
+            return map;
+        }
+
+        private List<ExportedMorphRecord> SynthesizeArkit52BaseRecords(
+            DAZCharacterSelector dcs,
+            DAZSkinV2 skin,
+            DAZMorphBank morphBank,
+            bool includeEyeLookMorphs)
+        {
+            List<ExportedMorphRecord> results = new List<ExportedMorphRecord>();
+            if (skin == null || skin.dazMesh == null) return results;
+
+            DAZMesh dazMesh = skin.dazMesh;
+            int numBase = dazMesh.numBaseVertices;
+            Vector3[] baseVerts = new Vector3[numBase];
+            if (dazMesh.baseVertices != null && dazMesh.baseVertices.Length >= numBase)
+            {
+                Array.Copy(dazMesh.baseVertices, baseVerts, numBase);
+            }
+            // Prefer morphed UV coordinates mapped back to base vertices so eye pivots match customized face shape
+            Vector3[] morphedUV = dazMesh.morphedUVVertices ?? dazMesh.UVVertices;
+            Dictionary<int, int> uvMapForBase = dazMesh.uvVertToBaseVert;
+            if (morphedUV != null && uvMapForBase != null)
+            {
+                foreach (KeyValuePair<int, int> kv in uvMapForBase)
+                {
+                    if (kv.Key >= 0 && kv.Key < morphedUV.Length && kv.Value >= 0 && kv.Value < numBase)
+                    {
+                        baseVerts[kv.Value] = morphedUV[kv.Key];
+                    }
+                }
+            }
+
+            Dictionary<string, DAZMorph> lookup = BuildMorphNameLookup(morphBank);
+            HashSet<string> emitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int r = 0; r < ARKIT_RULES.Length; r++)
+            {
+                ArkitRule rule = ARKIT_RULES[r];
+                if (emitted.Contains(rule.ArkitName)) continue;
+
+                DAZMorph src = null;
+                for (int c = 0; c < rule.Candidates.Length; c++)
+                {
+                    if (lookup.TryGetValue(rule.Candidates[c], out src) && src != null)
+                        break;
+                }
+                if (src == null) continue;
+
+                if (!src.deltasLoaded)
+                {
+                    try { src.LoadDeltas(); } catch { }
+                }
+                if (src.deltas == null || src.deltas.Length == 0) continue;
+
+                List<DAZMorphVertex> outDeltas = new List<DAZMorphVertex>(src.deltas.Length);
+                for (int i = 0; i < src.deltas.Length; i++)
+                {
+                    DAZMorphVertex dv = src.deltas[i];
+                    if (dv.vertex < 0 || dv.vertex >= numBase) continue;
+                    float w = rule.Weight;
+                    if (rule.SideSplit != 0)
+                    {
+                        // Unity LH: character's LEFT is -X, RIGHT is +X
+                        float leftX = -baseVerts[dv.vertex].x;
+                        float lMask = Smoothstep(-0.012f, 0.012f, leftX);
+                        w *= (rule.SideSplit > 0 ? lMask : (1f - lMask));
+                    }
+                    Vector3 d = dv.delta * w;
+                    if (d.sqrMagnitude > 1e-12f)
+                    {
+                        DAZMorphVertex mv = new DAZMorphVertex();
+                        mv.vertex = dv.vertex;
+                        mv.delta = d;
+                        outDeltas.Add(mv);
+                    }
+                }
+
+                if (outDeltas.Count > 0)
+                {
+                    emitted.Add(rule.ArkitName);
+                    ExportedMorphRecord rec = new ExportedMorphRecord();
+                    rec.Id = rule.ArkitName;
+                    rec.Uid = "ARKit52/" + rule.ArkitName;
+                    rec.DisplayName = rule.ArkitName;
+                    rec.Region = "Head";
+                    rec.Group = "ARKit52";
+                    rec.Category = "arkit";
+                    rec.Min = 0f;
+                    rec.Max = 1f;
+                    rec.Value = 0f;
+                    rec.IsArkit = true;
+                    rec.Deltas = outDeltas;
+                    results.Add(rec);
+                }
+            }
+
+            // Synthesize 8 ARKit eyeLook* Morph Targets by rotating lEye/rEye-weighted base vertices
+            if (includeEyeLookMorphs && orderedBones != null && bodyVertBoneIdx != null && bodyVertBoneWgt != null)
+            {
+                int lEyeBoneIdx = -1, rEyeBoneIdx = -1;
+                Vector3 lPivot = Vector3.zero, rPivot = Vector3.zero;
+                for (int i = 0; i < orderedBones.Count; i++)
+                {
+                    DAZBone b = orderedBones[i];
+                    if (b == null) continue;
+                    if (string.Equals(b.id, "lEye", StringComparison.OrdinalIgnoreCase))
+                    {
+                        lEyeBoneIdx = i;
+                        lPivot = b.morphedLocalToWorldMatrix.GetColumn(3);
+                    }
+                    else if (string.Equals(b.id, "rEye", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rEyeBoneIdx = i;
+                        rPivot = b.morphedLocalToWorldMatrix.GetColumn(3);
+                    }
+                }
+
+                if (lEyeBoneIdx >= 0 || rEyeBoneIdx >= 0)
+                {
+                    float[] lBaseW = new float[numBase];
+                    float[] rBaseW = new float[numBase];
+                    Dictionary<int, int> uvToBase = dazMesh.uvVertToBaseVert;
+                    for (int uv = 0; uv < bodyVertCount; uv++)
+                    {
+                        int bi = uv;
+                        if (uvToBase != null && uvToBase.ContainsKey(uv)) bi = uvToBase[uv];
+                        if (bi < 0 || bi >= numBase) continue;
+                        int base4 = uv * 4;
+                        for (int k = 0; k < 4; k++)
+                        {
+                            int bIdx = bodyVertBoneIdx[base4 + k];
+                            float bw = bodyVertBoneWgt[base4 + k];
+                            if (bw <= 1e-4f) continue;
+                            if (bIdx == lEyeBoneIdx && bw > lBaseW[bi]) lBaseW[bi] = bw;
+                            if (bIdx == rEyeBoneIdx && bw > rBaseW[bi]) rBaseW[bi] = bw;
+                        }
+                    }
+
+                    // Unity LH: face forward +Z, up +Y, character LEFT is -X
+                    // Using Quaternion.AngleAxis (Unity LH rotation rule: +angle around +X pitches DOWN, -angle pitches UP;
+                    // +angle around +Y turns toward +X = character RIGHT, -angle around +Y turns toward -X = character LEFT)
+                    float deg = 20f;
+                    AddEyeLookTarget(results, emitted, "eyeLookUpLeft", baseVerts, lBaseW, lPivot, Quaternion.AngleAxis(-deg, Vector3.right));
+                    AddEyeLookTarget(results, emitted, "eyeLookDownLeft", baseVerts, lBaseW, lPivot, Quaternion.AngleAxis(deg, Vector3.right));
+                    AddEyeLookTarget(results, emitted, "eyeLookInLeft", baseVerts, lBaseW, lPivot, Quaternion.AngleAxis(deg, Vector3.up));
+                    AddEyeLookTarget(results, emitted, "eyeLookOutLeft", baseVerts, lBaseW, lPivot, Quaternion.AngleAxis(-deg, Vector3.up));
+
+                    AddEyeLookTarget(results, emitted, "eyeLookUpRight", baseVerts, rBaseW, rPivot, Quaternion.AngleAxis(-deg, Vector3.right));
+                    AddEyeLookTarget(results, emitted, "eyeLookDownRight", baseVerts, rBaseW, rPivot, Quaternion.AngleAxis(deg, Vector3.right));
+                    AddEyeLookTarget(results, emitted, "eyeLookInRight", baseVerts, rBaseW, rPivot, Quaternion.AngleAxis(-deg, Vector3.up));
+                    AddEyeLookTarget(results, emitted, "eyeLookOutRight", baseVerts, rBaseW, rPivot, Quaternion.AngleAxis(deg, Vector3.up));
+                }
+            }
+
+            return results;
+        }
+
+        private static void AddEyeLookTarget(
+            List<ExportedMorphRecord> results,
+            HashSet<string> emitted,
+            string targetName,
+            Vector3[] baseVerts,
+            float[] weights,
+            Vector3 pivot,
+            Quaternion rot)
+        {
+            if (emitted.Contains(targetName)) return;
+            List<DAZMorphVertex> deltas = new List<DAZMorphVertex>();
+            for (int i = 0; i < baseVerts.Length; i++)
+            {
+                float w = weights[i];
+                if (w <= 1e-4f) continue;
+                Vector3 off = baseVerts[i] - pivot;
+                Vector3 rotOff = rot * off;
+                Vector3 d = (rotOff - off) * w;
+                if (d.sqrMagnitude > 1e-12f)
+                {
+                    DAZMorphVertex mv = new DAZMorphVertex();
+                    mv.vertex = i;
+                    mv.delta = d;
+                    deltas.Add(mv);
+                }
+            }
+            if (deltas.Count > 0)
+            {
+                emitted.Add(targetName);
+                ExportedMorphRecord rec = new ExportedMorphRecord();
+                rec.Id = targetName;
+                rec.Uid = "ARKit52/" + targetName;
+                rec.DisplayName = targetName;
+                rec.Region = "Head";
+                rec.Group = "ARKit52";
+                rec.Category = "arkit";
+                rec.Min = 0f;
+                rec.Max = 1f;
+                rec.Value = 0f;
+                rec.IsArkit = true;
+                rec.Deltas = deltas;
+                results.Add(rec);
+            }
+        }
+
+        private IEnumerator ExportBodyMorphsV2BKCoroutine(
+            DAZCharacterSelector dcs,
+            DAZSkinV2 skin,
+            string meshDir,
+            JSONClass manifest,
+            StringBuilder log)
+        {
+            if (dcs == null || skin == null || skin.dazMesh == null || dcs.morphBank1 == null)
+                yield break;
+
+            DAZMorphBank morphBank = dcs.morphBank1;
+            DAZMesh dazMesh = skin.dazMesh;
+            int numBase = dazMesh.numBaseVertices;
+
+            string preset = (morphPresetJSON != null ? morphPresetJSON.val : "Active + Core Face/Body + ARKit 52") ?? "";
+            bool includeCore = preset.Contains("Core");
+            bool includeArkit = preset.Contains("ARKit");
+            bool includeAll = preset.Contains("All Pure-Vertex");
+            int maxMorphCap = includeAll ? 600 : 240;
+
+            string[] userKeywords = null;
+            if (morphKeywordFilterJSON != null && !string.IsNullOrEmpty(morphKeywordFilterJSON.val))
+            {
+                string[] rawKw = morphKeywordFilterJSON.val.Split(new char[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                userKeywords = new string[rawKw.Length];
+                for (int i = 0; i < rawKw.Length; i++) userKeywords[i] = rawKw[i].Trim().ToLowerInvariant();
+            }
+
+            List<ExportedMorphRecord> records = new List<ExportedMorphRecord>();
+            HashSet<string> addedUids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            List<DAZMorph> allMorphs = morphBank.morphs;
+            if (allMorphs != null)
+            {
+                for (int i = 0; i < allMorphs.Count; i++)
+                {
+                    if (records.Count >= maxMorphCap) break;
+                    DAZMorph dm = allMorphs[i];
+                    if (dm == null || !IsPureVertexMorph(dm)) continue;
+
+                    string uidKey = !string.IsNullOrEmpty(dm.uid) ? dm.uid : dm.morphName;
+                    if (string.IsNullOrEmpty(uidKey) || addedUids.Contains(uidKey)) continue;
+
+                    bool isActive = Mathf.Abs(dm.morphValue) > 0.001f;
+                    string lowText = (((dm.displayName ?? "") + " " + (dm.morphName ?? "") + " " + (dm.group ?? "")).ToLowerInvariant());
+                    bool matchesUserKw = (userKeywords != null && MatchesAnyKeyword(lowText, userKeywords));
+                    bool matchesCore = includeCore && dm.visible && (MatchesAnyKeyword(lowText, CORE_FACE_KEYWORDS) || MatchesAnyKeyword(lowText, CORE_BODY_KEYWORDS));
+                    bool matchesAll = includeAll && dm.visible;
+
+                    if (!isActive && !matchesUserKw && !matchesCore && !matchesAll) continue;
+
+                    if (!dm.deltasLoaded)
+                    {
+                        try { dm.LoadDeltas(); } catch { }
+                    }
+                    if (dm.deltas == null || dm.deltas.Length == 0) continue;
+
+                    List<DAZMorphVertex> cleanDeltas = new List<DAZMorphVertex>(dm.deltas.Length);
+                    for (int k = 0; k < dm.deltas.Length; k++)
+                    {
+                        DAZMorphVertex dv = dm.deltas[k];
+                        if (dv.vertex >= 0 && dv.vertex < numBase && dv.delta.sqrMagnitude > 1e-12f)
+                        {
+                            cleanDeltas.Add(dv);
+                        }
+                    }
+                    if (cleanDeltas.Count == 0) continue;
+
+                    addedUids.Add(uidKey);
+                    ExportedMorphRecord rec = new ExportedMorphRecord();
+                    rec.Id = !string.IsNullOrEmpty(dm.morphName) ? dm.morphName : uidKey;
+                    rec.Uid = uidKey;
+                    rec.DisplayName = !string.IsNullOrEmpty(dm.displayName) ? dm.displayName : rec.Id;
+                    rec.Region = dm.region ?? "Head";
+                    rec.Group = dm.group ?? "";
+                    rec.Category = ClassifyMorphCategory(dm);
+                    rec.Min = dm.min;
+                    rec.Max = dm.max;
+                    rec.Value = dm.morphValue;
+                    rec.IsArkit = false;
+                    rec.Deltas = cleanDeltas;
+                    records.Add(rec);
+
+                    if ((records.Count % 25) == 0)
+                    {
+                        yield return null;
+                    }
+                }
+            }
+
+            if (includeArkit)
+            {
+                List<ExportedMorphRecord> arkitRecs = SynthesizeArkit52BaseRecords(dcs, skin, morphBank, true);
+                for (int i = 0; i < arkitRecs.Count; i++)
+                {
+                    records.Add(arkitRecs[i]);
+                }
+            }
+
+            if (records.Count == 0) yield break;
+
+            // Serialize sparse V2BK binary
+            int totalBytes = 16;
+            for (int i = 0; i < records.Count; i++)
+            {
+                totalBytes += 4 + records[i].Deltas.Count * 16;
+            }
+            byte[] bin = new byte[totalBytes];
+            int pos = 0;
+            bin[pos++] = (byte)'V';
+            bin[pos++] = (byte)'2';
+            bin[pos++] = (byte)'B';
+            bin[pos++] = (byte)'K';
+            WriteUInt32(bin, ref pos, 1u);
+            WriteUInt32(bin, ref pos, (uint)numBase);
+            WriteUInt32(bin, ref pos, (uint)records.Count);
+
+            JSONArray morphsJson = new JSONArray();
+            for (int i = 0; i < records.Count; i++)
+            {
+                ExportedMorphRecord r = records[i];
+                WriteUInt32(bin, ref pos, (uint)r.Deltas.Count);
+                for (int k = 0; k < r.Deltas.Count; k++)
+                {
+                    DAZMorphVertex dv = r.Deltas[k];
+                    WriteInt32(bin, ref pos, dv.vertex);
+                    WriteFloat(bin, ref pos, dv.delta.x);
+                    WriteFloat(bin, ref pos, dv.delta.y);
+                    WriteFloat(bin, ref pos, dv.delta.z);
+                }
+
+                JSONClass mj = new JSONClass();
+                mj["index"].AsInt = i;
+                mj["id"] = r.Id;
+                mj["uid"] = r.Uid;
+                mj["displayName"] = r.DisplayName;
+                mj["region"] = r.Region;
+                mj["group"] = r.Group;
+                mj["category"] = r.Category;
+                mj["min"].AsFloat = r.Min;
+                mj["max"].AsFloat = r.Max;
+                mj["value"].AsFloat = r.Value;
+                mj["isArkit"].AsBool = r.IsArkit;
+                mj["deltaCount"].AsInt = r.Deltas.Count;
+                morphsJson.Add(mj);
+            }
+
+            string relPath = "meshes/body_morphs.v2bmk";
+            FileManagerSecure.WriteAllBytes(meshDir + "/body_morphs.v2bmk", bin);
+            manifest["morphsFile"] = relPath;
+            manifest["morphs"] = morphsJson;
+            log.AppendLine("Morphs (V2BK): " + records.Count + " shape keys (" + (totalBytes / 1024) + " KB)");
+        }
+
+        // =====================================================================
+        // v3.0: Direct Modular UE5 Export (Pure C# glTF 2.0 Binary .glb)
+        // =====================================================================
+
+        private struct UEMatInfo
+        {
+            public string SlotName;
+            public string Archetype;
+            public bool TwoSided;
+            public string DiffuseTexId;
+            public string DecalTexId;
+            public string NormalTexId;
+            public string SpecTexId;
+            public string GlossTexId;
+            public string AlphaTexId;
+            public Color Tint;
+            public Color RootColor;
+            public Color TipColor;
+            public float Roughness;
+            public float Metallic;
+            public float Specular;
+            public float NormalStrength;
+            public float Opacity;
+            public float AlphaAdjust;
+        }
+
+        private IEnumerator ExportPersonToUECoroutine()
+        {
+            isExporting = true;
+            StringBuilder log = new StringBuilder();
+
+            Atom atom = GetContainingAtom();
+            if (atom == null)
+            {
+                SetStatus("ERROR: Containing atom is null.");
+                isExporting = false;
+                yield break;
+            }
+
+            DAZCharacterSelector dcs = atom.GetStorableByID("geometry") as DAZCharacterSelector;
+            if (dcs == null || dcs.selectedCharacter == null || dcs.selectedCharacter.skin == null)
+            {
+                SetStatus("ERROR: Character or DAZSkinV2 is not loaded.");
+                isExporting = false;
+                yield break;
+            }
+
+            DAZCharacter selectedChar = dcs.selectedCharacter;
+            DAZSkinV2 skin = selectedChar.skin;
+            DAZBones rootBones = dcs.rootBones != null ? dcs.rootBones : selectedChar.rootBonesForSkinning;
+
+            string folderName = SanitizeFileName(exportNameJSON.val);
+            if (string.IsNullOrEmpty(folderName))
+            {
+                folderName = SanitizeFileName(atom.uid) + "_UE5";
+            }
+
+            string exportDir = UE_EXPORT_ROOT + "/" + folderName;
+            string meshDir = exportDir + "/meshes";
+            string texDir = exportDir + "/textures";
+
+            try
+            {
+                FileManagerSecure.CreateDirectory(UE_EXPORT_ROOT);
+                FileManagerSecure.CreateDirectory(exportDir);
+                FileManagerSecure.CreateDirectory(meshDir);
+                FileManagerSecure.CreateDirectory(texDir);
+            }
+            catch (Exception ex)
+            {
+                SetStatus("ERROR creating UE export directories: " + ex.Message);
+                isExporting = false;
+                yield break;
+            }
+
+            // Reset shared export caches
+            exportedTextureIdByInstance = new Dictionary<int, string>();
+            texturesJsonArray = new JSONArray();
+            exportedMaterialIdByInstance = new Dictionary<int, string>();
+            materialsJsonArray = new JSONArray();
+            boneIdToIndex = new Dictionary<string, int>();
+            orderedBones = new List<DAZBone>();
+            textureCounter = 0;
+            materialCounter = 0;
+            bodyVertBoneIdx = null;
+            bodyVertBoneWgt = null;
+            bodyVertCount = 0;
+
+            SetStatus("UE5 1/5 Collecting Genesis 2 skeleton + floor root bone...");
+            yield return null;
+
+            CollectOrderedBones(rootBones);
+            for (int i = 0; i < orderedBones.Count; i++)
+            {
+                boneIdToIndex[orderedBones[i].id] = i;
+            }
+
+            // Compute floor Y from body rest vertices so UE5 root bone sits cleanly at (0,0,0) under feet
+            DAZMesh bodyDazMesh = skin.dazMesh;
+            Vector3[] bodyRestVerts = bodyDazMesh.morphedUVVertices;
+            if (bodyRestVerts == null || bodyRestVerts.Length != bodyDazMesh.numUVVertices)
+                bodyRestVerts = bodyDazMesh.UVVertices;
+
+            float floorY = 0f;
+            if (bodyRestVerts != null && bodyRestVerts.Length > 0)
+            {
+                floorY = float.MaxValue;
+                for (int i = 0; i < bodyRestVerts.Length; i++)
+                {
+                    if (bodyRestVerts[i].y < floorY) floorY = bodyRestVerts[i].y;
+                }
+                if (floorY > 10f || floorY < -10f) floorY = 0f;
+            }
+
+            // Build UE unified skeleton arrays (index 0 = synthetic "root", index i+1 = orderedBones[i])
+            int jointCount = orderedBones.Count + 1;
+            string[] jointNames = new string[jointCount];
+            int[] jointParents = new int[jointCount];
+            Matrix4x4[] jointWorldGltf = new Matrix4x4[jointCount];
+
+            jointNames[0] = "root";
+            jointParents[0] = -1;
+            jointWorldGltf[0] = Matrix4x4.identity;
+
+            for (int i = 0; i < orderedBones.Count; i++)
+            {
+                DAZBone b = orderedBones[i];
+                int jIdx = i + 1;
+                jointNames[jIdx] = b.id;
+                int pIdx = 0; // default parent = root
+                if (b.parentBone != null && boneIdToIndex.ContainsKey(b.parentBone.id))
+                {
+                    pIdx = boneIdToIndex[b.parentBone.id] + 1;
+                }
+                jointParents[jIdx] = pIdx;
+                jointWorldGltf[jIdx] = UnityMatToGltfMat(b.morphedLocalToWorldMatrix, floorY);
+            }
+
+            JSONArray partsJson = new JSONArray();
+            Dictionary<string, UEMatInfo> ueMaterials = new Dictionary<string, UEMatInfo>();
+            JSONArray arkitNamesJson = new JSONArray();
+
+            // -----------------------------------------------------------------
+            // 2. Export Primary Body GLB (with ARKit 52 Morph Targets)
+            // -----------------------------------------------------------------
+            SetStatus("UE5 2/5 Building modular Body .glb + ARKit 52 Morph Targets...");
+            yield return null;
+
+            try
+            {
+                ushort[] wBoneIdx;
+                float[] wBoneWgt;
+                BuildBodySkinWeights(skin, bodyDazMesh, out wBoneIdx, out wBoneWgt);
+                bodyVertBoneIdx = wBoneIdx;
+                bodyVertBoneWgt = wBoneWgt;
+                bodyVertCount = bodyDazMesh.numUVVertices;
+
+                // Shift bone indices by +1 to account for synthetic "root" at index 0
+                ushort[] ueBodyJoints = ShiftJointIndices(wBoneIdx, bodyVertCount, 1);
+
+                Material[] mats = (skin.GPUmaterials != null && skin.GPUmaterials.Length > 0) ? skin.GPUmaterials : bodyDazMesh.materials;
+                bool[] matsEnabled = (skin.materialsEnabled != null && skin.materialsEnabled.Length > 0) ? skin.materialsEnabled : bodyDazMesh.materialsEnabled;
+                string[] matNames = (skin.materialNames != null && skin.materialNames.Length > 0) ? skin.materialNames : bodyDazMesh.materialNames;
+
+                List<string> slotNames;
+                List<bool> matVisList;
+                CollectUEMaterials(mats, matsEnabled, matNames, "body", "", texDir, ueMaterials, out slotNames, out matVisList);
+
+                List<byte> fCounts;
+                List<short> fMats;
+                List<uint> fIdx;
+                CollectDAZMeshFaces(bodyDazMesh, matVisList, out fCounts, out fMats, out fIdx);
+
+                Vector3[] normals = bodyDazMesh.morphedUVNormals ?? bodyDazMesh.UVNormals;
+                Vector2[] uvs = bodyDazMesh.UV ?? bodyDazMesh.OrigUV;
+
+                // Build Morph Targets for UE Body (ARKit 52 + optional relative body/face morphs)
+                List<string> targetNames = new List<string>();
+                List<Vector3[]> targetUvDeltas = new List<Vector3[]>();
+
+                if (ueIncludeArkit52JSON.val && dcs.morphBank1 != null)
+                {
+                    List<ExportedMorphRecord> arkitRecs = SynthesizeArkit52BaseRecords(dcs, skin, dcs.morphBank1, ueBakeEyeLookMorphsJSON.val);
+                    for (int a = 0; a < arkitRecs.Count; a++)
+                    {
+                        Vector3[] uvD = ExpandBaseDeltasToUV(arkitRecs[a].Deltas, bodyDazMesh);
+                        targetNames.Add(arkitRecs[a].Id);
+                        targetUvDeltas.Add(uvD);
+                        arkitNamesJson.Add(arkitRecs[a].Id);
+                    }
+                }
+
+                if (ueIncludeBodyFaceMorphsJSON.val && dcs.morphBank1 != null && dcs.morphBank1.morphs != null)
+                {
+                    int extraAdded = 0;
+                    for (int m = 0; m < dcs.morphBank1.morphs.Count && extraAdded < 60; m++)
+                    {
+                        DAZMorph dm = dcs.morphBank1.morphs[m];
+                        if (dm == null || !dm.visible || !IsPureVertexMorph(dm)) continue;
+                        string low = ((dm.displayName ?? dm.morphName) ?? "").ToLowerInvariant();
+                        if (!MatchesAnyKeyword(low, CORE_FACE_KEYWORDS) && !MatchesAnyKeyword(low, CORE_BODY_KEYWORDS)) continue;
+                        if (!dm.deltasLoaded) { try { dm.LoadDeltas(); } catch { } }
+                        if (dm.deltas == null || dm.deltas.Length == 0) continue;
+                        List<DAZMorphVertex> dl = new List<DAZMorphVertex>(dm.deltas);
+                        targetNames.Add(dm.displayName ?? dm.morphName);
+                        targetUvDeltas.Add(ExpandBaseDeltasToUV(dl, bodyDazMesh));
+                        extraAdded++;
+                    }
+                }
+
+                byte[] bodyGlb = BuildModularSkinnedGlb(
+                    "Body",
+                    jointNames, jointParents, jointWorldGltf,
+                    bodyRestVerts, normals, uvs, floorY,
+                    ueBodyJoints, wBoneWgt,
+                    fCounts, fMats, fIdx, slotNames,
+                    targetNames, targetUvDeltas
+                );
+                FileManagerSecure.WriteAllBytes(meshDir + "/body.glb", bodyGlb);
+
+                JSONClass bp = new JSONClass();
+                bp["id"] = "body";
+                bp["name"] = "Body";
+                bp["role"] = "body";
+                bp["file"] = "meshes/body.glb";
+                bp["isPrimarySkeleton"].AsBool = true;
+                JSONArray bSlots = new JSONArray();
+                for (int s = 0; s < slotNames.Count; s++)
+                {
+                    if (!string.IsNullOrEmpty(slotNames[s])) bSlots.Add(slotNames[s]);
+                }
+                bp["materialSlots"] = bSlots;
+                partsJson.Add(bp);
+                log.AppendLine("UE Body GLB: " + bodyRestVerts.Length + " verts, " + targetNames.Count + " morph targets (" + (bodyGlb.Length / 1024) + " KB)");
+            }
+            catch (Exception ex)
+            {
+                SuperController.LogError("[VaM2UE] Body GLB error: " + ex);
+                log.AppendLine("Body GLB error: " + ex.Message);
+            }
+            yield return null;
+
+            // -----------------------------------------------------------------
+            // 3. Export Modular Clothing GLBs (sharing exact same skeleton)
+            // -----------------------------------------------------------------
+            if (exportClothingJSON.val && dcs.clothingItems != null)
+            {
+                int cIdx = 0;
+                for (int i = 0; i < dcs.clothingItems.Length; i++)
+                {
+                    DAZClothingItem ci = dcs.clothingItems[i];
+                    if (ci == null || !ci.active || !ci.gameObject.activeInHierarchy) continue;
+
+                    SetStatus("UE5 3/5 Exporting modular clothing: " + ci.displayName);
+                    yield return null;
+
+                    try
+                    {
+                        ExportUEModularDynamicItem(ci, "clothing", ref cIdx, jointNames, jointParents, jointWorldGltf, floorY, meshDir, texDir, partsJson, ueMaterials, log);
+                    }
+                    catch (Exception ex)
+                    {
+                        log.AppendLine("UE Clothing error (" + ci.displayName + "): " + ex.Message);
+                    }
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // 4. Export Modular Hair GLBs (Mesh Hair + Sim Hair -> Game-Ready Ribbon Cards)
+            // -----------------------------------------------------------------
+            if (exportHairJSON.val && dcs.hairItems != null)
+            {
+                int hIdx = 0;
+                for (int i = 0; i < dcs.hairItems.Length; i++)
+                {
+                    DAZHairGroup hi = dcs.hairItems[i];
+                    if (hi == null || !hi.active || !hi.gameObject.activeInHierarchy) continue;
+
+                    SetStatus("UE5 4/5 Exporting modular hair: " + hi.displayName);
+                    yield return null;
+
+                    try
+                    {
+                        ExportUEModularDynamicItem(hi, "hair_card", ref hIdx, jointNames, jointParents, jointWorldGltf, floorY, meshDir, texDir, partsJson, ueMaterials, log);
+                    }
+                    catch (Exception ex)
+                    {
+                        log.AppendLine("UE Hair mesh error (" + hi.displayName + "): " + ex.Message);
+                    }
+
+                    HairSettings[] hsArr = hi.GetComponentsInChildren<HairSettings>(false);
+                    for (int h = 0; h < hsArr.Length; h++)
+                    {
+                        HairSettings hs = hsArr[h];
+                        if (hs == null || !hs.gameObject.activeInHierarchy) continue;
+                        try
+                        {
+                            ExportUESimHairRibbonGlb(hi, hs, dcs, ref hIdx, jointNames, jointParents, jointWorldGltf, floorY, meshDir, partsJson, ueMaterials, log);
+                        }
+                        catch (Exception ex)
+                        {
+                            log.AppendLine("UE SimHair card error (" + hi.displayName + "): " + ex.Message);
+                        }
+                        yield return null;
+                    }
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // 5. Write Unified ue_manifest.json
+            // -----------------------------------------------------------------
+            SetStatus("UE5 5/5 Writing ue_manifest.json...");
+            yield return null;
+
+            JSONClass ueManifest = new JSONClass();
+            ueManifest["format"] = "VaM2UE";
+            ueManifest["version"].AsInt = 3;
+            ueManifest["source"] = "VaM";
+            ueManifest["characterName"] = SanitizeFileName(atom.uid);
+            ueManifest["gender"] = dcs.gender.ToString().ToLowerInvariant();
+            ueManifest["coordinateConvention"] = "glTF_RH_YUp_Meters";
+
+            JSONClass skelJson = new JSONClass();
+            skelJson["rootBone"] = "root";
+            skelJson["retargetRoot"] = "hip";
+            skelJson["preset"] = "Genesis2";
+            ueManifest["skeleton"] = skelJson;
+
+            JSONClass arkitJson = new JSONClass();
+            arkitJson["mappedCount"].AsInt = arkitNamesJson.Count;
+            arkitJson["hasEyeLookMorphs"].AsBool = ueBakeEyeLookMorphsJSON.val;
+            arkitJson["targets"] = arkitNamesJson;
+            ueManifest["arkit52"] = arkitJson;
+
+            ueManifest["parts"] = partsJson;
+
+            // Textures list
+            JSONArray ueTexArr = new JSONArray();
+            for (int t = 0; t < texturesJsonArray.Count; t++)
+            {
+                JSONNode tn = texturesJsonArray[t];
+                JSONClass ut = new JSONClass();
+                ut["id"] = tn["id"];
+                ut["file"] = tn["file"];
+                bool isNorm = tn["isNormal"].AsBool;
+                bool isLin = tn["isLinear"].AsBool;
+                ut["isNormal"].AsBool = isNorm;
+                ut["srgb"].AsBool = !(isNorm || isLin);
+                ueTexArr.Add(ut);
+            }
+            ueManifest["textures"] = ueTexArr;
+
+            // Materials dictionary keyed by slotName
+            JSONClass ueMatsObj = new JSONClass();
+            foreach (KeyValuePair<string, UEMatInfo> kv in ueMaterials)
+            {
+                UEMatInfo mi = kv.Value;
+                JSONClass mo = new JSONClass();
+                mo["archetype"] = mi.Archetype;
+                mo["twoSided"].AsBool = mi.TwoSided;
+
+                JSONClass mt = new JSONClass();
+                mt["diffuse"] = mi.DiffuseTexId ?? "";
+                mt["decal"] = mi.DecalTexId ?? "";
+                mt["normal"] = mi.NormalTexId ?? "";
+                mt["specular"] = mi.SpecTexId ?? "";
+                mt["gloss"] = mi.GlossTexId ?? "";
+                mt["alpha"] = mi.AlphaTexId ?? "";
+                mo["textures"] = mt;
+
+                JSONClass mc = new JSONClass();
+                mc["tint"] = ColorToJson(mi.Tint);
+                mc["rootColor"] = ColorToJson(mi.RootColor);
+                mc["tipColor"] = ColorToJson(mi.TipColor);
+                mo["colors"] = mc;
+
+                JSONClass ms = new JSONClass();
+                ms["roughness"].AsFloat = mi.Roughness;
+                ms["metallic"].AsFloat = mi.Metallic;
+                ms["specular"].AsFloat = mi.Specular;
+                ms["normalStrength"].AsFloat = mi.NormalStrength;
+                ms["opacity"].AsFloat = mi.Opacity;
+                ms["alphaAdjust"].AsFloat = mi.AlphaAdjust;
+                mo["scalars"] = ms;
+
+                ueMatsObj[kv.Key] = mo;
+            }
+            ueManifest["materials"] = ueMatsObj;
+
+            try
+            {
+                FileManagerSecure.WriteAllText(exportDir + "/ue_manifest.json", ueManifest.ToString(""));
+                string fullPath = FileManagerSecure.GetFullPath(exportDir);
+                SetStatus(
+                    "DIRECT UE5 EXPORT COMPLETE!\n"
+                    + "Output folder:\n" + fullPath + "\n\n"
+                    + "- Modular Parts (.glb): " + partsJson.Count + "\n"
+                    + "- ARKit 52 Morph Targets: " + arkitNamesJson.Count + "\n"
+                    + "- Materials: " + ueMaterials.Count + "\n"
+                    + "- Textures (PNG): " + ueTexArr.Count + "\n\n"
+                    + "Next: In Unreal Engine 5 -> Tools -> VaM2UE -> Import Character and pick ue_manifest.json!\n\n"
+                    + log.ToString()
+                );
+            }
+            catch (Exception ex)
+            {
+                SetStatus("ERROR writing ue_manifest.json: " + ex.Message);
+            }
+
+            isExporting = false;
+        }
+
+        private static ushort[] ShiftJointIndices(ushort[] src, int vertCount, int offset)
+        {
+            ushort[] dst = new ushort[vertCount * 4];
+            if (src == null) return dst;
+            int len = Mathf.Min(src.Length, dst.Length);
+            for (int i = 0; i < len; i++)
+            {
+                dst[i] = (ushort)(src[i] + offset);
+            }
+            return dst;
+        }
+
+        private static Vector3[] ExpandBaseDeltasToUV(List<DAZMorphVertex> baseDeltas, DAZMesh dazMesh)
+        {
+            int numUV = dazMesh.numUVVertices;
+            int numBase = dazMesh.numBaseVertices;
+            Vector3[] baseTable = new Vector3[numBase];
+            for (int i = 0; i < baseDeltas.Count; i++)
+            {
+                int vi = baseDeltas[i].vertex;
+                if (vi >= 0 && vi < numBase) baseTable[vi] = baseDeltas[i].delta;
+            }
+            Vector3[] uvOut = new Vector3[numUV];
+            Dictionary<int, int> uvMap = dazMesh.uvVertToBaseVert;
+            for (int u = 0; u < numUV; u++)
+            {
+                int bi = u;
+                if (uvMap != null && uvMap.ContainsKey(u)) bi = uvMap[u];
+                if (bi >= 0 && bi < numBase) uvOut[u] = baseTable[bi];
+            }
+            return uvOut;
+        }
+
+        private void CollectUEMaterials(
+            Material[] mats,
+            bool[] matsEnabled,
+            string[] matNames,
+            string category,
+            string prefix,
+            string texDir,
+            Dictionary<string, UEMatInfo> ueMaterials,
+            out List<string> slotNames,
+            out List<bool> matVisList)
+        {
+            slotNames = new List<string>();
+            matVisList = new List<bool>();
+            int count = (mats != null) ? mats.Length : 0;
+
+            for (int m = 0; m < count; m++)
+            {
+                Material mat = mats[m];
+                bool enabled = (matsEnabled == null || m >= matsEnabled.Length) ? true : matsEnabled[m];
+                bool visible = enabled && !IsHiddenMaterial(mat);
+                matVisList.Add(visible);
+
+                string rawName = (matNames != null && m < matNames.Length && !string.IsNullOrEmpty(matNames[m]))
+                    ? matNames[m]
+                    : (mat != null ? mat.name : ("Mat_" + m));
+                string slotName = string.IsNullOrEmpty(prefix) ? rawName : (prefix + "_" + rawName);
+                slotName = SanitizeFileName(slotName);
+
+                if (!visible && !exportHiddenMaterialsJSON.val)
+                {
+                    slotNames.Add("");
+                    continue;
+                }
+
+                slotNames.Add(slotName);
+                if (ueMaterials.ContainsKey(slotName) || mat == null) continue;
+
+                string lowName = rawName.ToLowerInvariant();
+                string lowShader = (mat.shader != null ? mat.shader.name : "").ToLowerInvariant();
+
+                UEMatInfo info = new UEMatInfo();
+                info.SlotName = slotName;
+                info.Tint = mat.HasProperty("_Color") ? mat.GetColor("_Color") : Color.white;
+                info.RootColor = new Color(0.1f, 0.06f, 0.04f, 1f);
+                info.TipColor = new Color(0.22f, 0.14f, 0.09f, 1f);
+                info.AlphaAdjust = mat.HasProperty("_AlphaAdjust") ? mat.GetFloat("_AlphaAdjust") : 0f;
+                info.Opacity = Mathf.Clamp01(info.Tint.a + info.AlphaAdjust);
+                info.NormalStrength = mat.HasProperty("_DiffuseBumpiness") ? mat.GetFloat("_DiffuseBumpiness") : (mat.HasProperty("_BumpScale") ? mat.GetFloat("_BumpScale") : 0.8f);
+                info.Metallic = mat.HasProperty("_Metallic") ? mat.GetFloat("_Metallic") : 0f;
+                float specInt = mat.HasProperty("_SpecInt") ? mat.GetFloat("_SpecInt") : (mat.HasProperty("_SpecularIntensity") ? mat.GetFloat("_SpecularIntensity") : 0.5f);
+                info.Specular = Mathf.Clamp(specInt * 0.24f, 0.05f, 0.8f);
+                float gloss = mat.HasProperty("_Shininess") ? mat.GetFloat("_Shininess") : (mat.HasProperty("_Gloss") ? mat.GetFloat("_Gloss") : 4f);
+                info.Roughness = Mathf.Clamp(1f - (gloss - 1.5f) / 7.5f, 0.15f, 0.88f);
+
+                if (exportTexturesJSON.val)
+                {
+                    if (mat.HasProperty("_MainTex") && mat.GetTexture("_MainTex") != null)
+                        info.DiffuseTexId = ExportTexture(mat.GetTexture("_MainTex"), slotName + "_MainTex", false, false, texDir);
+                    if (mat.HasProperty("_DecalTex") && mat.GetTexture("_DecalTex") != null)
+                        info.DecalTexId = ExportTexture(mat.GetTexture("_DecalTex"), slotName + "_DecalTex", false, false, texDir);
+                    if (mat.HasProperty("_BumpMap") && mat.GetTexture("_BumpMap") != null)
+                        info.NormalTexId = ExportTexture(mat.GetTexture("_BumpMap"), slotName + "_BumpMap", true, true, texDir);
+                    if (mat.HasProperty("_SpecTex") && mat.GetTexture("_SpecTex") != null)
+                        info.SpecTexId = ExportTexture(mat.GetTexture("_SpecTex"), slotName + "_SpecTex", false, true, texDir);
+                    if (mat.HasProperty("_GlossTex") && mat.GetTexture("_GlossTex") != null)
+                        info.GlossTexId = ExportTexture(mat.GetTexture("_GlossTex"), slotName + "_GlossTex", false, true, texDir);
+                    if (mat.HasProperty("_AlphaTex") && mat.GetTexture("_AlphaTex") != null)
+                        info.AlphaTexId = ExportTexture(mat.GetTexture("_AlphaTex"), slotName + "_AlphaTex", false, true, texDir);
+                }
+
+                // Classify archetype cleanly for VaM2UE Master Materials
+                if (lowName.Contains("eyemoisture") || lowName.Contains("cornea") || lowName.Contains("eyereflection") || lowName.Contains("tear"))
+                {
+                    info.Archetype = "eye_cornea";
+                    info.Opacity = 0.04f;
+                    info.Roughness = 0.02f;
+                }
+                else if (lowName.Contains("eyelash") || lowName.Contains("lash"))
+                {
+                    info.Archetype = "eyelash";
+                    info.TwoSided = true;
+                }
+                else if (lowName.Contains("pupil"))
+                {
+                    info.Archetype = "pupil";
+                    info.Roughness = 0.92f;
+                    info.Specular = 0.0f;
+                }
+                else if (lowName.Contains("iris"))
+                {
+                    info.Archetype = "iris";
+                    info.Roughness = 0.65f;
+                    info.Specular = 0.10f;
+                }
+                else if (category == "body" && lowName.Contains("lip"))
+                {
+                    info.Archetype = "lips";
+                    info.Roughness = 0.34f;
+                }
+                else if (category == "body" && lowShader.Contains("subsurface") && !lowName.Contains("teeth") && !lowName.Contains("sclera") && !lowName.Contains("nail") && !lowName.Contains("tongue") && !lowName.Contains("mouth"))
+                {
+                    info.Archetype = "skin";
+                }
+                else if (category == "hair_card" || lowName.Contains("scalp") || lowShader.Contains("hair"))
+                {
+                    info.Archetype = "hair_card";
+                    info.TwoSided = true;
+                }
+                else if (info.Opacity < 0.95f || !string.IsNullOrEmpty(info.AlphaTexId) || lowShader.Contains("alpha") || lowShader.Contains("transparent"))
+                {
+                    info.Archetype = "cloth_translucent";
+                    info.TwoSided = true;
+                }
+                else
+                {
+                    info.Archetype = "cloth_opaque";
+                    info.TwoSided = true;
+                }
+
+                ueMaterials[slotName] = info;
+            }
+        }
+
+        private void ExportUEModularDynamicItem(
+            DAZDynamicItem item,
+            string role,
+            ref int counter,
+            string[] jointNames,
+            int[] jointParents,
+            Matrix4x4[] jointWorldGltf,
+            float floorY,
+            string meshDir,
+            string texDir,
+            JSONArray partsJson,
+            Dictionary<string, UEMatInfo> ueMaterials,
+            StringBuilder log)
+        {
+            DAZSkinWrap[] wraps = item.GetComponentsInChildren<DAZSkinWrap>(false);
+            string safeDisp = SanitizeFileName(item.displayName);
+
+            for (int i = 0; i < wraps.Length; i++)
+            {
+                DAZSkinWrap sw = wraps[i];
+                if (sw == null || sw.dazMesh == null || !sw.gameObject.activeInHierarchy) continue;
+                DAZMesh dm = sw.dazMesh;
+                int vCount = dm.numUVVertices;
+                if (vCount <= 0) continue;
+
+                Vector3[] restVerts = dm.morphedUVVertices ?? dm.UVVertices;
+                Vector3[] normals = dm.morphedUVNormals ?? dm.UVNormals;
+                Vector2[] uvs = dm.UV ?? dm.OrigUV;
+
+                ushort[] wIdx = null;
+                float[] wWgt = null;
+                if (sw.wrapStore != null && sw.wrapStore.wrapVertices != null && bodyVertBoneIdx != null)
+                {
+                    TransferSkinWrapWeights(sw.wrapStore.wrapVertices, dm, out wIdx, out wWgt);
+                }
+                ushort[] ueJoints = ShiftJointIndices(wIdx, vCount, 1);
+
+                Material[] mats = (sw.GPUmaterials != null && sw.GPUmaterials.Length > 0) ? sw.GPUmaterials : dm.materials;
+                bool[] matsEn = (sw.materialsEnabled != null && sw.materialsEnabled.Length > 0) ? sw.materialsEnabled : dm.materialsEnabled;
+                string[] matNames = (sw.materialNames != null && sw.materialNames.Length > 0) ? sw.materialNames : dm.materialNames;
+
+                List<string> slotNames;
+                List<bool> matVis;
+                CollectUEMaterials(mats, matsEn, matNames, role, safeDisp, texDir, ueMaterials, out slotNames, out matVis);
+
+                List<byte> fCounts;
+                List<short> fMats;
+                List<uint> fIdx;
+                CollectDAZMeshFaces(dm, matVis, out fCounts, out fMats, out fIdx);
+                if (fCounts.Count == 0) continue;
+
+                counter++;
+                string partId = (role == "hair_card" ? "hair_" : "cloth_") + counter.ToString("00") + "_" + safeDisp;
+                string relFile = "meshes/" + partId + ".glb";
+
+                byte[] glb = BuildModularSkinnedGlb(
+                    partId,
+                    jointNames, jointParents, jointWorldGltf,
+                    restVerts, normals, uvs, floorY,
+                    ueJoints, wWgt,
+                    fCounts, fMats, fIdx, slotNames,
+                    null, null
+                );
+                FileManagerSecure.WriteAllBytes(meshDir + "/" + partId + ".glb", glb);
+
+                JSONClass pj = new JSONClass();
+                pj["id"] = partId;
+                pj["name"] = item.displayName;
+                pj["role"] = role;
+                pj["file"] = relFile;
+                pj["isPrimarySkeleton"].AsBool = false;
+                JSONArray pSlots = new JSONArray();
+                for (int s = 0; s < slotNames.Count; s++)
+                {
+                    if (!string.IsNullOrEmpty(slotNames[s])) pSlots.Add(slotNames[s]);
+                }
+                pj["materialSlots"] = pSlots;
+                partsJson.Add(pj);
+                log.AppendLine("  UE " + role + " [" + partId + "]: " + vCount + " verts");
+            }
+        }
+
+        private void ExportUESimHairRibbonGlb(
+            DAZHairGroup hairItem,
+            HairSettings hs,
+            DAZCharacterSelector dcs,
+            ref int hIdx,
+            string[] jointNames,
+            int[] jointParents,
+            Matrix4x4[] jointWorldGltf,
+            float floorY,
+            string meshDir,
+            JSONArray partsJson,
+            Dictionary<string, UEMatInfo> ueMaterials,
+            StringBuilder log)
+        {
+            if (hs.StandsSettings == null || hs.StandsSettings.Segments < 2) return;
+            int segments = hs.StandsSettings.Segments;
+            Vector3[] rawPts = null;
+            int strandCount = 0;
+
+            if (hs.RuntimeData != null && hs.RuntimeData.Particles != null && hs.RuntimeData.Particles.Count >= segments)
+            {
+                try
+                {
+                    GPParticle[] parts = null;
+                    if (hs.RuntimeData.Particles.ComputeBuffer != null)
+                    {
+                        parts = new GPParticle[hs.RuntimeData.Particles.Count];
+                        hs.RuntimeData.Particles.ComputeBuffer.GetData(parts);
+                    }
+                    else if (hs.RuntimeData.Particles.Data != null)
+                    {
+                        parts = hs.RuntimeData.Particles.Data;
+                    }
+                    if (parts != null && parts.Length >= segments)
+                    {
+                        strandCount = parts.Length / segments;
+                        rawPts = new Vector3[strandCount * segments];
+                        for (int i = 0; i < rawPts.Length; i++) rawPts[i] = parts[i].Position;
+                    }
+                }
+                catch { }
+            }
+            if (rawPts == null || strandCount == 0) return;
+
+            DAZBone attachBone = dcs.headBone;
+            int headJointIdx = 1; // fallback
+            if (attachBone != null && boneIdToIndex.ContainsKey(attachBone.id))
+                headJointIdx = boneIdToIndex[attachBone.id] + 1;
+            Matrix4x4 poseToRest = (attachBone != null)
+                ? (attachBone.morphedLocalToWorldMatrix * GetBonePosedMatrix(attachBone).inverse)
+                : Matrix4x4.identity;
+
+            float baseWidth = 0.0045f;
+            Color rootColor = new Color(0.12f, 0.08f, 0.06f, 1f);
+            Color tipColor = new Color(0.22f, 0.15f, 0.10f, 1f);
+            if (hs.RenderSettings != null && hs.RenderSettings.RootTipColorProvider != null)
+            {
+                rootColor = hs.RenderSettings.RootTipColorProvider.RootColor;
+                tipColor = hs.RenderSettings.RootTipColorProvider.TipColor;
+            }
+            if (hs.LODSettings != null && hs.LODSettings.FixedWidth > 0.0001f)
+            {
+                baseWidth = Mathf.Clamp(hs.LODSettings.FixedWidth * 2.4f, 0.0025f, 0.012f);
+            }
+
+            // Build lightweight Game-Ready Ribbon Strips in rest space
+            List<Vector3> verts = new List<Vector3>(strandCount * segments * 2);
+            List<Vector3> norms = new List<Vector3>(strandCount * segments * 2);
+            List<Vector2> uvs = new List<Vector2>(strandCount * segments * 2);
+            List<byte> fCounts = new List<byte>();
+            List<short> fMats = new List<short>();
+            List<uint> fIdx = new List<uint>();
+
+            for (int s = 0; s < strandCount; s++)
+            {
+                int bIdx = s * segments;
+                float len = 0f;
+                Vector3[] sPts = new Vector3[segments];
+                for (int k = 0; k < segments; k++)
+                {
+                    sPts[k] = poseToRest.MultiplyPoint3x4(rawPts[bIdx + k]);
+                    if (k > 0) len += Vector3.Distance(sPts[k], sPts[k - 1]);
+                }
+                if (len < 0.001f) continue;
+
+                int vStart = verts.Count;
+                Vector3 prevSide = Vector3.right;
+                for (int k = 0; k < segments; k++)
+                {
+                    Vector3 tang = (k == 0) ? (sPts[1] - sPts[0]) : (k == segments - 1 ? (sPts[k] - sPts[k - 1]) : (sPts[k + 1] - sPts[k - 1]));
+                    if (tang.sqrMagnitude < 1e-10f) tang = Vector3.down; else tang.Normalize();
+                    Vector3 refAx = (Mathf.Abs(tang.z) < 0.9f) ? Vector3.forward : Vector3.right;
+                    Vector3 side = Vector3.Cross(tang, refAx);
+                    if (side.sqrMagnitude < 1e-10f) side = prevSide;
+                    else
+                    {
+                        side.Normalize();
+                        if (Vector3.Dot(side, prevSide) < 0f) side = -side;
+                    }
+                    prevSide = side;
+                    Vector3 nrm = Vector3.Cross(side, tang).normalized;
+
+                    float t = (float)k / (float)(segments - 1);
+                    float hw = baseWidth * (1f - 0.78f * t);
+                    verts.Add(sPts[k] - side * hw);
+                    verts.Add(sPts[k] + side * hw);
+                    norms.Add(nrm);
+                    norms.Add(nrm);
+                    uvs.Add(new Vector2(0f, t));
+                    uvs.Add(new Vector2(1f, t));
+                }
+
+                for (int k = 0; k < segments - 1; k++)
+                {
+                    uint a = (uint)(vStart + k * 2);
+                    fCounts.Add(4);
+                    fMats.Add(0);
+                    fIdx.Add(a);
+                    fIdx.Add(a + 1);
+                    fIdx.Add(a + 3);
+                    fIdx.Add(a + 2);
+                }
+            }
+
+            if (fCounts.Count == 0) return;
+
+            int vTotal = verts.Count;
+            ushort[] wIdx = new ushort[vTotal * 4];
+            float[] wWgt = new float[vTotal * 4];
+            for (int i = 0; i < vTotal; i++)
+            {
+                wIdx[i * 4] = (ushort)headJointIdx;
+                wWgt[i * 4] = 1f;
+            }
+
+            hIdx++;
+            string safeName = SanitizeFileName(hairItem.displayName);
+            string partId = "hair_" + hIdx.ToString("00") + "_" + safeName;
+            string slotName = "HairMat_" + safeName;
+
+            if (!ueMaterials.ContainsKey(slotName))
+            {
+                UEMatInfo hm = new UEMatInfo();
+                hm.SlotName = slotName;
+                hm.Archetype = "hair_card";
+                hm.TwoSided = true;
+                hm.Tint = rootColor;
+                hm.RootColor = rootColor;
+                hm.TipColor = tipColor;
+                hm.Roughness = 0.38f;
+                hm.Specular = 0.25f;
+                hm.Opacity = 1f;
+                ueMaterials[slotName] = hm;
+            }
+
+            List<string> slotNames = new List<string> { slotName };
+            byte[] glb = BuildModularSkinnedGlb(
+                partId,
+                jointNames, jointParents, jointWorldGltf,
+                verts.ToArray(), norms.ToArray(), uvs.ToArray(), floorY,
+                wIdx, wWgt,
+                fCounts, fMats, fIdx, slotNames,
+                null, null
+            );
+            FileManagerSecure.WriteAllBytes(meshDir + "/" + partId + ".glb", glb);
+
+            JSONClass pj = new JSONClass();
+            pj["id"] = partId;
+            pj["name"] = hairItem.displayName;
+            pj["role"] = "hair_card";
+            pj["file"] = "meshes/" + partId + ".glb";
+            pj["isPrimarySkeleton"].AsBool = false;
+            JSONArray pSlots = new JSONArray();
+            pSlots.Add(slotName);
+            pj["materialSlots"] = pSlots;
+            partsJson.Add(pj);
+            log.AppendLine("  UE SimHair Cards [" + partId + "]: " + strandCount + " ribbons (" + vTotal + " verts)");
+        }
+
+        private static Matrix4x4 UnityMatToGltfMat(Matrix4x4 mU, float floorY)
+        {
+            // P_ug = diag(-1, 1, 1, 1); M_g = P_ug * M_u * P_ug with Y shifted by -floorY
+            Matrix4x4 mG = mU;
+            mG.m01 = -mU.m01; mG.m02 = -mU.m02; mG.m03 = -mU.m03;
+            mG.m10 = -mU.m10; mG.m13 = mU.m13 - floorY;
+            mG.m20 = -mU.m20;
+            return mG;
+        }
+
+        private static Quaternion MatrixToQuaternion(Matrix4x4 m)
+        {
+            Vector3 fwd = new Vector3(m.m02, m.m12, m.m22);
+            Vector3 up = new Vector3(m.m01, m.m11, m.m21);
+            if (fwd.sqrMagnitude < 1e-8f || up.sqrMagnitude < 1e-8f) return Quaternion.identity;
+            return Quaternion.LookRotation(fwd.normalized, up.normalized);
+        }
+
+        private static void AppendBytesAligned4(List<byte> bin, byte[] data, out int byteOffset)
+        {
+            while ((bin.Count & 3) != 0) bin.Add(0);
+            byteOffset = bin.Count;
+            bin.AddRange(data);
+        }
+
+        private static byte[] BuildModularSkinnedGlb(
+            string meshName,
+            string[] jointNames,
+            int[] jointParents,
+            Matrix4x4[] jointWorldGltf,
+            Vector3[] unityVerts,
+            Vector3[] unityNormals,
+            Vector2[] uvs,
+            float floorY,
+            ushort[] jointIdx4,
+            float[] jointWgt4,
+            List<byte> faceCounts,
+            List<short> faceMats,
+            List<uint> faceIndices,
+            List<string> slotNames,
+            List<string> targetNames,
+            List<Vector3[]> targetUnityDeltas)
+        {
+            int vCount = unityVerts.Length;
+            int jointCount = jointNames.Length;
+            List<byte> bin = new List<byte>(vCount * 64);
+
+            // Helper to register bufferView + accessor
+            JSONArray bufferViews = new JSONArray();
+            JSONArray accessors = new JSONArray();
+
+            Func<byte[], int, int, string, int, Vector3, Vector3, bool, int> addAccessor =
+                delegate(byte[] raw, int compType, int count, string accType, int target, Vector3 minV, Vector3 maxV, bool hasMinMax)
+                {
+                    int bOff;
+                    AppendBytesAligned4(bin, raw, out bOff);
+                    int bvIdx = bufferViews.Count;
+                    JSONClass bv = new JSONClass();
+                    bv["buffer"].AsInt = 0;
+                    bv["byteOffset"].AsInt = bOff;
+                    bv["byteLength"].AsInt = raw.Length;
+                    if (target != 0) bv["target"].AsInt = target;
+                    bufferViews.Add(bv);
+
+                    int accIdx = accessors.Count;
+                    JSONClass acc = new JSONClass();
+                    acc["bufferView"].AsInt = bvIdx;
+                    acc["componentType"].AsInt = compType;
+                    acc["count"].AsInt = count;
+                    acc["type"] = accType;
+                    if (hasMinMax)
+                    {
+                        acc["min"] = Vec3ToJson(minV);
+                        acc["max"] = Vec3ToJson(maxV);
+                    }
+                    accessors.Add(acc);
+                    return accIdx;
+                };
+
+            // 1. POSITION (glTF RH: (-x, y - floorY, z))
+            byte[] posBuf = new byte[vCount * 12];
+            int pPos = 0;
+            Vector3 minP = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            Vector3 maxP = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+            for (int i = 0; i < vCount; i++)
+            {
+                float gx = -unityVerts[i].x;
+                float gy = unityVerts[i].y - floorY;
+                float gz = unityVerts[i].z;
+                if (gx < minP.x) minP.x = gx; if (gx > maxP.x) maxP.x = gx;
+                if (gy < minP.y) minP.y = gy; if (gy > maxP.y) maxP.y = gy;
+                if (gz < minP.z) minP.z = gz; if (gz > maxP.z) maxP.z = gz;
+                WriteFloat(posBuf, ref pPos, gx);
+                WriteFloat(posBuf, ref pPos, gy);
+                WriteFloat(posBuf, ref pPos, gz);
+            }
+            int accPos = addAccessor(posBuf, 5126, vCount, "VEC3", 34962, minP, maxP, true);
+
+            // 2. NORMAL (glTF RH: (-nx, ny, nz))
+            byte[] nrmBuf = new byte[vCount * 12];
+            int pNrm = 0;
+            for (int i = 0; i < vCount; i++)
+            {
+                Vector3 n = (unityNormals != null && i < unityNormals.Length) ? unityNormals[i] : Vector3.up;
+                Vector3 gn = new Vector3(-n.x, n.y, n.z);
+                if (gn.sqrMagnitude < 1e-8f) gn = Vector3.up; else gn.Normalize();
+                WriteFloat(nrmBuf, ref pNrm, gn.x);
+                WriteFloat(nrmBuf, ref pNrm, gn.y);
+                WriteFloat(nrmBuf, ref pNrm, gn.z);
+            }
+            int accNrm = addAccessor(nrmBuf, 5126, vCount, "VEC3", 34962, Vector3.zero, Vector3.zero, false);
+
+            // 3. TEXCOORD_0 (glTF V = 1 - Unity V)
+            byte[] uvBuf = new byte[vCount * 8];
+            int pUv = 0;
+            for (int i = 0; i < vCount; i++)
+            {
+                Vector2 uv = (uvs != null && i < uvs.Length) ? uvs[i] : Vector2.zero;
+                WriteFloat(uvBuf, ref pUv, uv.x);
+                WriteFloat(uvBuf, ref pUv, 1f - uv.y);
+            }
+            int accUv = addAccessor(uvBuf, 5126, vCount, "VEC2", 34962, Vector3.zero, Vector3.zero, false);
+
+            // 4. JOINTS_0 (VEC4 UNSIGNED_SHORT = 5123) & WEIGHTS_0 (VEC4 FLOAT = 5126)
+            byte[] jBuf = new byte[vCount * 8];
+            byte[] wBuf = new byte[vCount * 16];
+            int pJ = 0, pW = 0;
+            for (int i = 0; i < vCount; i++)
+            {
+                int b4 = i * 4;
+                float w0 = (jointWgt4 != null && b4 + 3 < jointWgt4.Length) ? jointWgt4[b4] : 1f;
+                float w1 = (jointWgt4 != null && b4 + 3 < jointWgt4.Length) ? jointWgt4[b4 + 1] : 0f;
+                float w2 = (jointWgt4 != null && b4 + 3 < jointWgt4.Length) ? jointWgt4[b4 + 2] : 0f;
+                float w3 = (jointWgt4 != null && b4 + 3 < jointWgt4.Length) ? jointWgt4[b4 + 3] : 0f;
+                float sum = w0 + w1 + w2 + w3;
+                if (sum > 1e-6f) { w0 /= sum; w1 /= sum; w2 /= sum; w3 /= sum; }
+                else { w0 = 1f; w1 = w2 = w3 = 0f; }
+
+                ushort j0 = (jointIdx4 != null && b4 + 3 < jointIdx4.Length && jointIdx4[b4] < jointCount) ? jointIdx4[b4] : (ushort)0;
+                ushort j1 = (jointIdx4 != null && b4 + 3 < jointIdx4.Length && jointIdx4[b4 + 1] < jointCount) ? jointIdx4[b4 + 1] : (ushort)0;
+                ushort j2 = (jointIdx4 != null && b4 + 3 < jointIdx4.Length && jointIdx4[b4 + 2] < jointCount) ? jointIdx4[b4 + 2] : (ushort)0;
+                ushort j3 = (jointIdx4 != null && b4 + 3 < jointIdx4.Length && jointIdx4[b4 + 3] < jointCount) ? jointIdx4[b4 + 3] : (ushort)0;
+
+                WriteUInt16(jBuf, ref pJ, j0); WriteUInt16(jBuf, ref pJ, j1); WriteUInt16(jBuf, ref pJ, j2); WriteUInt16(jBuf, ref pJ, j3);
+                WriteFloat(wBuf, ref pW, w0); WriteFloat(wBuf, ref pW, w1); WriteFloat(wBuf, ref pW, w2); WriteFloat(wBuf, ref pW, w3);
+            }
+            int accJoints = addAccessor(jBuf, 5123, vCount, "VEC4", 34962, Vector3.zero, Vector3.zero, false);
+            int accWeights = addAccessor(wBuf, 5126, vCount, "VEC4", 34962, Vector3.zero, Vector3.zero, false);
+
+            // 5. Morph Targets (POSITION deltas in glTF RH: (-dx, dy, dz))
+            JSONArray targetsJson = new JSONArray();
+            JSONArray targetNamesJson = new JSONArray();
+            if (targetNames != null && targetUnityDeltas != null)
+            {
+                for (int t = 0; t < targetNames.Count; t++)
+                {
+                    Vector3[] dArr = targetUnityDeltas[t];
+                    if (dArr == null || dArr.Length != vCount) continue;
+                    byte[] dBuf = new byte[vCount * 12];
+                    int pD = 0;
+                    Vector3 dMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+                    Vector3 dMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+                    for (int i = 0; i < vCount; i++)
+                    {
+                        float dx = -dArr[i].x;
+                        float dy = dArr[i].y;
+                        float dz = dArr[i].z;
+                        if (dx < dMin.x) dMin.x = dx; if (dx > dMax.x) dMax.x = dx;
+                        if (dy < dMin.y) dMin.y = dy; if (dy > dMax.y) dMax.y = dy;
+                        if (dz < dMin.z) dMin.z = dz; if (dz > dMax.z) dMax.z = dz;
+                        WriteFloat(dBuf, ref pD, dx);
+                        WriteFloat(dBuf, ref pD, dy);
+                        WriteFloat(dBuf, ref pD, dz);
+                    }
+                    int accD = addAccessor(dBuf, 5126, vCount, "VEC3", 34962, dMin, dMax, true);
+                    JSONClass tObj = new JSONClass();
+                    tObj["POSITION"].AsInt = accD;
+                    targetsJson.Add(tObj);
+                    targetNamesJson.Add(targetNames[t]);
+                }
+            }
+
+            // 6. Group triangulated faces by material slot (reversing winding for LH->RH!)
+            Dictionary<int, List<uint>> trisByMat = new Dictionary<int, List<uint>>();
+            int cursor = 0;
+            for (int f = 0; f < faceCounts.Count; f++)
+            {
+                int fc = faceCounts[f];
+                int matIdx = faceMats[f];
+                if (matIdx < 0 || matIdx >= slotNames.Count || string.IsNullOrEmpty(slotNames[matIdx]))
+                {
+                    cursor += fc;
+                    continue;
+                }
+                List<uint> triList;
+                if (!trisByMat.TryGetValue(matIdx, out triList))
+                {
+                    triList = new List<uint>();
+                    trisByMat[matIdx] = triList;
+                }
+                if (fc >= 3)
+                {
+                    uint i0 = faceIndices[cursor];
+                    for (int k = 1; k + 1 < fc; k++)
+                    {
+                        // Reversed winding (i0, i_{k+1}, i_k) keeps outward normals under det(P_ug) = -1
+                        triList.Add(i0);
+                        triList.Add(faceIndices[cursor + k + 1]);
+                        triList.Add(faceIndices[cursor + k]);
+                    }
+                }
+                cursor += fc;
+            }
+
+            JSONArray gltfMaterials = new JSONArray();
+            JSONArray primitives = new JSONArray();
+            Dictionary<int, int> matSlotToGltfIdx = new Dictionary<int, int>();
+
+            foreach (KeyValuePair<int, List<uint>> kv in trisByMat)
+            {
+                int mSlot = kv.Key;
+                List<uint> tIdx = kv.Value;
+                if (tIdx.Count == 0) continue;
+
+                int gltfMatIdx = gltfMaterials.Count;
+                matSlotToGltfIdx[mSlot] = gltfMatIdx;
+                JSONClass gm = new JSONClass();
+                gm["name"] = slotNames[mSlot];
+                JSONClass pbr = new JSONClass();
+                pbr["roughnessFactor"].AsFloat = 0.5f;
+                pbr["metallicFactor"].AsFloat = 0.0f;
+                gm["pbrMetallicRoughness"] = pbr;
+                gltfMaterials.Add(gm);
+
+                byte[] idxBuf = new byte[tIdx.Count * 4];
+                int pI = 0;
+                for (int k = 0; k < tIdx.Count; k++) WriteUInt32(idxBuf, ref pI, tIdx[k]);
+                int accIdx = addAccessor(idxBuf, 5125, tIdx.Count, "SCALAR", 34963, Vector3.zero, Vector3.zero, false);
+
+                JSONClass prim = new JSONClass();
+                JSONClass attrs = new JSONClass();
+                attrs["POSITION"].AsInt = accPos;
+                attrs["NORMAL"].AsInt = accNrm;
+                attrs["TEXCOORD_0"].AsInt = accUv;
+                attrs["JOINTS_0"].AsInt = accJoints;
+                attrs["WEIGHTS_0"].AsInt = accWeights;
+                prim["attributes"] = attrs;
+                prim["indices"].AsInt = accIdx;
+                prim["material"].AsInt = gltfMatIdx;
+                if (targetsJson.Count > 0) prim["targets"] = targetsJson;
+                primitives.Add(prim);
+            }
+
+            // 7. InverseBindMatrices (MAT4 column-major)
+            byte[] ibmBuf = new byte[jointCount * 64];
+            int pIbm = 0;
+            for (int j = 0; j < jointCount; j++)
+            {
+                Matrix4x4 inv = jointWorldGltf[j].inverse;
+                // glTF MAT4 is column-major!
+                WriteFloat(ibmBuf, ref pIbm, inv.m00); WriteFloat(ibmBuf, ref pIbm, inv.m10); WriteFloat(ibmBuf, ref pIbm, inv.m20); WriteFloat(ibmBuf, ref pIbm, inv.m30);
+                WriteFloat(ibmBuf, ref pIbm, inv.m01); WriteFloat(ibmBuf, ref pIbm, inv.m11); WriteFloat(ibmBuf, ref pIbm, inv.m21); WriteFloat(ibmBuf, ref pIbm, inv.m31);
+                WriteFloat(ibmBuf, ref pIbm, inv.m02); WriteFloat(ibmBuf, ref pIbm, inv.m12); WriteFloat(ibmBuf, ref pIbm, inv.m22); WriteFloat(ibmBuf, ref pIbm, inv.m32);
+                WriteFloat(ibmBuf, ref pIbm, inv.m03); WriteFloat(ibmBuf, ref pIbm, inv.m13); WriteFloat(ibmBuf, ref pIbm, inv.m23); WriteFloat(ibmBuf, ref pIbm, inv.m33);
+            }
+            int accIbm = addAccessor(ibmBuf, 5126, jointCount, "MAT4", 0, Vector3.zero, Vector3.zero, false);
+
+            // 8. Nodes: 0..jointCount-1 = skeleton joints, node[jointCount] = skinned mesh node
+            JSONArray nodes = new JSONArray();
+            List<int>[] childrenByJoint = new List<int>[jointCount];
+            for (int j = 0; j < jointCount; j++) childrenByJoint[j] = new List<int>();
+            for (int j = 1; j < jointCount; j++)
+            {
+                int p = (jointParents[j] >= 0 && jointParents[j] < jointCount) ? jointParents[j] : 0;
+                childrenByJoint[p].Add(j);
+            }
+
+            for (int j = 0; j < jointCount; j++)
+            {
+                JSONClass jn = new JSONClass();
+                jn["name"] = jointNames[j];
+                Matrix4x4 localM = (j == 0) ? jointWorldGltf[0] : (jointWorldGltf[jointParents[j]].inverse * jointWorldGltf[j]);
+                Vector3 t = new Vector3(localM.m03, localM.m13, localM.m23);
+                Quaternion q = MatrixToQuaternion(localM);
+                jn["translation"] = Vec3ToJson(t);
+                JSONArray qArr = new JSONArray();
+                qArr.Add(new JSONData(q.x)); qArr.Add(new JSONData(q.y)); qArr.Add(new JSONData(q.z)); qArr.Add(new JSONData(q.w));
+                jn["rotation"] = qArr;
+                if (childrenByJoint[j].Count > 0)
+                {
+                    JSONArray ch = new JSONArray();
+                    for (int c = 0; c < childrenByJoint[j].Count; c++) ch.Add(new JSONData(childrenByJoint[j][c]));
+                    jn["children"] = ch;
+                }
+                nodes.Add(jn);
+            }
+
+            int meshNodeIdx = nodes.Count;
+            JSONClass meshNode = new JSONClass();
+            meshNode["name"] = meshName;
+            meshNode["mesh"].AsInt = 0;
+            meshNode["skin"].AsInt = 0;
+            nodes.Add(meshNode);
+
+            // 9. Assemble glTF Root JSON
+            while ((bin.Count & 3) != 0) bin.Add(0);
+            JSONClass gltf = new JSONClass();
+            JSONClass asset = new JSONClass();
+            asset["version"] = "2.0";
+            asset["generator"] = "VaM2Blender_UE_v3.0";
+            gltf["asset"] = asset;
+            gltf["scene"].AsInt = 0;
+
+            JSONArray scenes = new JSONArray();
+            JSONClass sc = new JSONClass();
+            JSONArray scNodes = new JSONArray();
+            scNodes.Add(new JSONData(0)); // root bone
+            scNodes.Add(new JSONData(meshNodeIdx));
+            sc["nodes"] = scNodes;
+            scenes.Add(sc);
+            gltf["scenes"] = scenes;
+            gltf["nodes"] = nodes;
+
+            JSONArray skins = new JSONArray();
+            JSONClass sk = new JSONClass();
+            sk["inverseBindMatrices"].AsInt = accIbm;
+            sk["skeleton"].AsInt = 0;
+            JSONArray skJoints = new JSONArray();
+            for (int j = 0; j < jointCount; j++) skJoints.Add(new JSONData(j));
+            sk["joints"] = skJoints;
+            skins.Add(sk);
+            gltf["skins"] = skins;
+
+            JSONArray meshes = new JSONArray();
+            JSONClass meshObj = new JSONClass();
+            meshObj["name"] = meshName;
+            meshObj["primitives"] = primitives;
+            if (targetNamesJson.Count > 0)
+            {
+                JSONArray wArr = new JSONArray();
+                for (int t = 0; t < targetNamesJson.Count; t++) wArr.Add(new JSONData(0f));
+                meshObj["weights"] = wArr;
+                JSONClass ex = new JSONClass();
+                ex["targetNames"] = targetNamesJson;
+                meshObj["extras"] = ex;
+            }
+            meshes.Add(meshObj);
+            gltf["meshes"] = meshes;
+            gltf["materials"] = gltfMaterials;
+            gltf["accessors"] = accessors;
+            gltf["bufferViews"] = bufferViews;
+
+            JSONArray buffers = new JSONArray();
+            JSONClass buf0 = new JSONClass();
+            buf0["byteLength"].AsInt = bin.Count;
+            buffers.Add(buf0);
+            gltf["buffers"] = buffers;
+
+            byte[] jsonBytesRaw = Encoding.UTF8.GetBytes(gltf.ToString(""));
+            int jsonPad = (4 - (jsonBytesRaw.Length & 3)) & 3;
+            int jsonChunkLen = jsonBytesRaw.Length + jsonPad;
+            int binChunkLen = bin.Count;
+            int totalLen = 12 + 8 + jsonChunkLen + 8 + binChunkLen;
+
+            byte[] glb = new byte[totalLen];
+            int outPos = 0;
+            WriteUInt32(glb, ref outPos, 0x46546C67u); // "glTF"
+            WriteUInt32(glb, ref outPos, 2u);
+            WriteUInt32(glb, ref outPos, (uint)totalLen);
+
+            WriteUInt32(glb, ref outPos, (uint)jsonChunkLen);
+            WriteUInt32(glb, ref outPos, 0x4E4F534Au); // "JSON"
+            Buffer.BlockCopy(jsonBytesRaw, 0, glb, outPos, jsonBytesRaw.Length);
+            outPos += jsonBytesRaw.Length;
+            for (int p = 0; p < jsonPad; p++) glb[outPos++] = 0x20; // space pad
+
+            WriteUInt32(glb, ref outPos, (uint)binChunkLen);
+            WriteUInt32(glb, ref outPos, 0x004E4942u); // "BIN\0"
+            bin.CopyTo(glb, outPos);
+            return glb;
         }
 
         // =====================================================================
