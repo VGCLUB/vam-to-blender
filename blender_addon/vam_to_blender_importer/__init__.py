@@ -949,8 +949,9 @@ def import_mesh_entry(
         n = fc[f_i]
         raw_poly = fi[cursor:cursor + n]
         cursor += n
-        # Reverse winding order so normals point outward in Blender RH space
-        poly = tuple(reversed(raw_poly))
+        # Unity LH front faces are CW; reflecting by det(P) = -1 maps CW directly to Blender RH CCW!
+        # Do NOT reverse winding (reversing twice would turn every mesh inside-out).
+        poly = tuple(raw_poly)
         # Deduplicate degenerate faces (Blender rejects faces with repeated vertices)
         if len(set(poly)) < 3:
             continue

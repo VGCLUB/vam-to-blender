@@ -4972,10 +4972,10 @@ namespace VaM2Blender
                     uint i0 = faceIndices[cursor];
                     for (int k = 1; k + 1 < fc; k++)
                     {
-                        // Reversed winding (i0, i_{k+1}, i_k) keeps outward normals under det(P_ug) = -1
+                        // Unity LH CW reflected by det(P_ug) = -1 maps directly to glTF RH CCW outward normals!
                         triList.Add(i0);
-                        triList.Add(faceIndices[cursor + k + 1]);
                         triList.Add(faceIndices[cursor + k]);
+                        triList.Add(faceIndices[cursor + k + 1]);
                     }
                 }
                 cursor += fc;

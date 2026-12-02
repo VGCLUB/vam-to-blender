@@ -194,7 +194,28 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
         abs_p = os.path.join(tex_dir, fname)
         rel_p = f"textures/{fname}"
 
-        if adj is not None and img.size[0] > 0 and img.size[1] > 0:
+        if tex_role == "alpha" and img.size[0] > 0 and img.size[1] > 0:
+            # Normalize any RGBA or RGB alpha image into a crisp grayscale mask so UE5 AlphaTex.R works universally!
+            w, h = img.size[0], img.size[1]
+            px = np.empty(w * h * 4, dtype=np.float32)
+            img.pixels.foreach_get(px)
+            arr = px.reshape((h, w, 4))
+            a_ch = arr[:, :, 3]
+            if float(a_ch.min()) < 0.98 and float(a_ch.max()) > 0.02:
+                mask = a_ch
+            else:
+                mask = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+            out_rgba = np.ones((h, w, 4), dtype=np.float32)
+            out_rgba[:, :, 0] = mask
+            out_rgba[:, :, 1] = mask
+            out_rgba[:, :, 2] = mask
+            tmp_img = bpy.data.images.new(name="__vam_ue_tmp_alpha", width=w, height=h, alpha=True)
+            try:
+                tmp_img.pixels.foreach_set(out_rgba.ravel())
+                vam_roundtrip._save_blender_image_png(tmp_img, abs_p)
+            finally:
+                bpy.data.images.remove(tmp_img)
+        elif adj is not None and img.size[0] > 0 and img.size[1] > 0:
             w, h = img.size[0], img.size[1]
             px = np.empty(w * h * 4, dtype=np.float32)
             img.pixels.foreach_get(px)
@@ -255,8 +276,14 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
                 opacity = float(bsdf.inputs["Alpha"].default_value)
             if role == "hair_card" and not bsdf.inputs["Base Color"].is_linked:
                 c = bsdf.inputs["Base Color"].default_value
-                root_col = [vam_roundtrip.linear_to_srgb(c[0]), vam_roundtrip.linear_to_srgb(c[1]), vam_roundtrip.linear_to_srgb(c[2]), 1.0]
-                tip_col = [min(1.0, root_col[0] * 1.4), min(1.0, root_col[1] * 1.4), min(1.0, root_col[2] * 1.4), 1.0]
+                rc = [vam_roundtrip.linear_to_srgb(c[0]), vam_roundtrip.linear_to_srgb(c[1]), vam_roundtrip.linear_to_srgb(c[2])]
+                # Lift pure (0,0,0) hair slightly so UE5 specular highlights read cleanly without washing gray
+                if max(rc) < 0.04:
+                    root_col = [0.018, 0.015, 0.022, 1.0]
+                    tip_col = [0.035, 0.030, 0.042, 1.0]
+                else:
+                    root_col = [rc[0], rc[1], rc[2], 1.0]
+                    tip_col = [min(1.0, rc[0] * 1.35), min(1.0, rc[1] * 1.35), min(1.0, rc[2] * 1.35), 1.0]
         for n in mat.node_tree.nodes:
             if n.type == "VALTORGB" and len(n.color_ramp.elements) >= 2:
                 e0 = n.color_ramp.elements[0].color
@@ -268,8 +295,11 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
     if archetype == "eye_cornea":
         opacity = 0.04
         roughness = 0.02
-    elif archetype == "cloth_opaque" and (tex_refs["alpha"] or opacity < 0.95):
-        archetype = "cloth_translucent"
+    elif archetype == "cloth_opaque":
+        if opacity < 0.85:
+            archetype = "cloth_translucent"
+        elif tex_refs["alpha"]:
+            archetype = "cloth_masked"
 
     return {
         "archetype": archetype,
@@ -461,6 +491,47 @@ def _prepare_temp_baked_body(src_body, tmp_arm, floor_z, morph_mode, bake_eye_lo
     return tmp_body, baked_co, sorted(arkit_present), list(targets_to_add.keys())
 
 
+def _ensure_outward_winding(mesh_data, check_face_front=False, force_flip=False):
+    """Ensure polygon winding points outward in Blender RH space (auto-repairs legacy v1/v2 inverted .blend meshes!).
+    Returns True if normals were flipped."""
+    if len(mesh_data.polygons) == 0:
+        return False
+    need_flip = bool(force_flip)
+    if not need_flip and check_face_front:
+        face_ids = {
+            i for i, m in enumerate(mesh_data.materials)
+            if m is not None and (m.get("vam_mat_name") or m.name).split(".")[0].strip().lower() == "face"
+        }
+        if face_ids:
+            ny = [p.normal.y for p in mesh_data.polygons if p.material_index in face_ids]
+            if ny and (sum(ny) / len(ny)) > 0.0:
+                need_flip = True
+    if not need_flip and not check_face_front:
+        # Check outward radial orientation against mesh centroid for closed/semi-closed garments
+        v_cnt = len(mesh_data.vertices)
+        if v_cnt > 0:
+            co = np.empty(v_cnt * 3, dtype=np.float32)
+            mesh_data.vertices.foreach_get("co", co)
+            center = co.reshape((v_cnt, 3)).mean(axis=0)
+            out_n = 0
+            in_n = 0
+            step = max(1, len(mesh_data.polygons) // 500)
+            for pi in range(0, len(mesh_data.polygons), step):
+                p = mesh_data.polygons[pi]
+                c = np.array(p.center[:], dtype=np.float32)
+                n = np.array(p.normal[:], dtype=np.float32)
+                if float(np.dot(n, c - center)) >= 0.0:
+                    out_n += 1
+                else:
+                    in_n += 1
+            if in_n > out_n * 1.4:
+                need_flip = True
+    if need_flip:
+        mesh_data.flip_normals()
+        mesh_data.update()
+    return need_flip
+
+
 def _export_single_modular_part(tmp_arm, part_obj, out_path, fmt="FBX"):
     """Export one modular SkeletalMesh part (tmp_arm + part_obj) cleanly to FBX or GLB."""
     bpy.ops.object.select_all(action="DESELECT")
@@ -623,6 +694,9 @@ def export_character_to_ue5(
                     mat, slot, "body", tex_dir, exported_tex_by_key, ue_textures, auto_bake_adjust=auto_bake_tex_adjust
                 )
 
+        # Auto-repair legacy inverted winding on temporary export Body (never mutates user's scene!)
+        body_was_flipped = _ensure_outward_winding(tmp_body.data, check_face_front=True)
+
         body_rel = f"meshes/body.{ext}"
         _export_single_modular_part(tmp_arm, tmp_body, os.path.join(out_dir, body_rel), fmt=mesh_format)
         parts_list.append({
@@ -641,6 +715,8 @@ def export_character_to_ue5(
         for obj in context.scene.objects:
             if obj == body or obj == arm or obj.name in tmp_col.objects:
                 continue
+            if obj.hide_viewport or obj.hide_render:
+                continue
             is_child = (obj.parent == arm) or (obj.parent == body)
             if not is_child:
                 continue
@@ -652,6 +728,20 @@ def export_character_to_ue5(
                     cloth_objs.append(obj)
             elif obj.type in ("CURVES", "CURVE"):
                 hair_curve_objs.append(obj)
+
+        # Filter out invisible VaM hair scalp emitter shells (e.g. "*_scalp" with no diffuse texture
+        # or paired with a Hair Curves object) so solid scalp helmets never cover the head in UE5!
+        curve_names_lower = [hc.name.lower() for hc in hair_curve_objs]
+        filtered_hair_meshes = []
+        for hobj in hair_mesh_objs:
+            h_low = hobj.name.lower()
+            mat_names_low = [(m.name.lower() if m else "") for m in hobj.data.materials]
+            is_scalp_shell = any("scalp" in mn for mn in mat_names_low) or ("scalp" in h_low)
+            has_paired_curves = any(h_low in cn for cn in curve_names_lower)
+            if is_scalp_shell and has_paired_curves:
+                continue
+            filtered_hair_meshes.append(hobj)
+        hair_mesh_objs = filtered_hair_meshes
 
         # Prepare body baseline for clothing refit
         baseline_b64 = body.get("vam_baseline_verts_b64", "")
@@ -668,24 +758,29 @@ def export_character_to_ue5(
             created_objs.append(c_obj)
             created_meshes.append(c_me)
 
-            # Flatten shape keys to rest basis
+            # Evaluate active shape keys (preserves VaM_LiveSim cloth-sim fit & user sculpts!)
             vc = len(c_me.vertices)
             if c_me.shape_keys and len(c_me.shape_keys.key_blocks) > 0:
-                ref_kb = c_me.shape_keys.reference_key or c_me.shape_keys.key_blocks[0]
-                co = np.empty(vc * 3, dtype=np.float32)
-                ref_kb.data.foreach_get("co", co)
+                co = vam_roundtrip._evaluate_rest_sculpted_coords(src_obj).copy()
                 c_obj.shape_key_clear()
             else:
                 co = np.empty(vc * 3, dtype=np.float32)
                 c_me.vertices.foreach_get("co", co)
-            co = co.reshape((vc, 3))
+                co = co.reshape((vc, 3))
 
-            # Auto-refit clothing against Baked-Identity Body
+            # Auto-refit clothing against Baked-Identity Body (preserving VaM_LiveSim offset!)
             if role == "clothing" and auto_refit_clothing and body_orig_co is not None and body_tris is not None and len(body_tris) > 0:
                 if src_obj.get("vam_orig_cloth_verts_b64"):
                     base_cloth = np.frombuffer(vam_morphs._decompress_b64(src_obj["vam_orig_cloth_verts_b64"]), dtype=np.float32).reshape((-1, 3))
                     if base_cloth.shape[0] == vc:
-                        co = base_cloth
+                        # Preserve active non-Basis shape keys (such as VaM_LiveSim cloth fit!) on top of base_cloth
+                        live_offset = np.zeros_like(base_cloth)
+                        if src_obj.data.shape_keys and len(src_obj.data.shape_keys.key_blocks) > 1:
+                            ref_kb = src_obj.data.shape_keys.reference_key or src_obj.data.shape_keys.key_blocks[0]
+                            rb = np.empty(vc * 3, dtype=np.float32)
+                            ref_kb.data.foreach_get("co", rb)
+                            live_offset = co - rb.reshape((vc, 3))
+                        co = base_cloth + live_offset
                 co = vcm.refit_mesh_by_nearest_triangles(co, body_orig_co, baked_body_co, body_tris)
 
             co[:, 2] -= floor_z
@@ -708,6 +803,7 @@ def export_character_to_ue5(
             m = c_obj.modifiers.new(name="Armature", type="ARMATURE")
             m.object = tmp_arm
             c_me.update()
+            _ensure_outward_winding(c_me, check_face_front=False, force_flip=body_was_flipped)
 
             safe_part = vam_roundtrip.sanitize_ascii_id(src_obj.name)
             prefix = "cloth" if role == "clothing" else "hair"

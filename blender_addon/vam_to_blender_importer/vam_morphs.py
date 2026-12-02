@@ -144,11 +144,14 @@ def import_body_morphs_v3(body_obj, bundle_dir, manifest):
         target_co = basis_co + entry["delta_uv"]
         kb.data.foreach_set("co", target_co.ravel())
 
-        s_min = float(meta.get("min", 0.0 if is_arkit else -1.0))
+        s_min = float(meta.get("min", 0.0 if is_arkit else 0.0))
         s_max = float(meta.get("max", 1.0))
+        if s_max <= s_min:
+            s_max = s_min + 1.0
         val = float(entry["value"])
-        kb.slider_min = min(s_min, val, -1.0 if not is_arkit else 0.0)
-        kb.slider_max = max(s_max, val, 1.0)
+        # Respect VaM's exact [min, max] bounds so [0..1] morphs cannot be dragged negative & inverted!
+        kb.slider_min = min(s_min, val)
+        kb.slider_max = max(s_max, val)
         kb.value = val
 
         catalog.append({

@@ -256,7 +256,9 @@ def tag_material_for_roundtrip(mat, meta, category, item_uid=""):
 # =============================================================================
 
 def find_vam_body_object(context):
-    obj = context.active_object
+    obj = getattr(context, "active_object", None)
+    if obj is None and getattr(context, "view_layer", None) is not None:
+        obj = context.view_layer.objects.active
     if obj is not None:
         if obj.type == "MESH" and obj.get("vam_is_body"):
             return obj

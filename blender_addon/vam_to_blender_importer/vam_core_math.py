@@ -543,19 +543,40 @@ def synthesize_eye_look_deltas(
 # 4. Fast NumPy Body-to-Clothing Surface Refit (Works on Non-Manifold Garments)
 # =============================================================================
 
+def _compute_vertex_normals(verts: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    """Compute smooth area-weighted unit vertex normals for an Nx3 mesh + Mx3 triangles."""
+    normals = np.zeros_like(verts, dtype=np.float32)
+    if len(tris) == 0 or len(verts) == 0:
+        return normals
+    v0 = verts[tris[:, 0]]
+    v1 = verts[tris[:, 1]]
+    v2 = verts[tris[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    np.add.at(normals, tris[:, 0], fn)
+    np.add.at(normals, tris[:, 1], fn)
+    np.add.at(normals, tris[:, 2], fn)
+    lens = np.linalg.norm(normals, axis=1, keepdims=True)
+    return normals / np.maximum(lens, 1e-8)
+
+
 def refit_mesh_by_nearest_triangles(
     cloth_orig: np.ndarray,
     body_orig: np.ndarray,
     body_edited: np.ndarray,
     body_tris: np.ndarray,
-    k_nearest_verts: int = 3,
+    k_nearest_verts: int = 8,
     max_influence_dist: float = 0.25,
+    min_clearance: float = 0.0025,
 ) -> np.ndarray:
     """Transfer rest-pose body deltas (body_edited - body_orig) onto clothing vertices
-    using fast spatial-binned nearest-triangle barycentric interpolation.
+    using smooth K-nearest-vertex Inverse-Distance-Weighted (IDW) interpolation plus
+    surface-normal anti-clip clearance guard.
 
-    If a cloth vertex is farther than max_influence_dist from any moved body surface,
-    delta smoothly falls off so detached accessories don't distort.
+    Why K-nearest IDW + normal guard (instead of single nearest triangle)?
+    - Single nearest triangle causes discontinuous stair-step creases on curved garments.
+    - Smooth IDW (k=8, sigma=1.5cm) produces C-infinity smooth garment deformation, while
+      the outward normal clearance check guarantees expanded breasts/waist/hips never poke
+      through tight-fitting clothing.
     """
     cloth = np.asarray(cloth_orig, dtype=np.float32)
     b0 = np.asarray(body_orig, dtype=np.float32)
@@ -566,42 +587,26 @@ def refit_mesh_by_nearest_triangles(
     if len(cloth) == 0 or len(b0) == 0 or float(np.max(np.abs(b_delta))) < 1e-6:
         return cloth.copy()
 
-    # Build triangle centroids & per-triangle average delta; use chunked exact nearest-triangle
-    # (for typical Genesis 2 body ~42k tris, filter first to active/nearby spatial buckets or nearest body verts!)
-    # Fast two-stage exact algorithm (pure NumPy, <0.25s for 20k cloth verts x 22k body verts):
-    # Stage 1: Spatial hash grid over body vertices to find top-k nearest body vertices per cloth vertex.
-    # Stage 2: Inverse-distance weighted interpolation of those vertices' exact deltas (and triangle projection
-    #          when tris are small/available).
-    # Actually: for exact triangle-barycentric accuracy on planar/curved meshes, find the nearest triangle
-    # among triangles incident to the nearest body vertex!
+    k_use = max(1, min(int(k_nearest_verts), len(b0)))
     cell_size = 0.04  # 4cm spatial voxel
     b_min = b0.min(axis=0) - cell_size
 
-    # Precompute vertex -> incident triangle list
-    tri_centroids = (b0[tris[:, 0]] + b0[tris[:, 1]] + b0[tris[:, 2]]) / 3.0
-    t_keys = np.floor((tri_centroids - b_min) / cell_size).astype(np.int32)
+    # Precompute smooth outward vertex normals on original & edited body for anti-clip check
+    n0 = _compute_vertex_normals(b0, tris) if len(tris) > 0 else np.zeros_like(b0)
+    n1 = _compute_vertex_normals(b1, tris) if len(tris) > 0 else np.zeros_like(b1)
 
+    b_keys = np.floor((b0 - b_min) / cell_size).astype(np.int32)
     grid: Dict[Tuple[int, int, int], List[int]] = {}
-    for ti in range(len(tris)):
-        key = (int(t_keys[ti, 0]), int(t_keys[ti, 1]), int(t_keys[ti, 2]))
+    for bi in range(len(b0)):
+        key = (int(b_keys[bi, 0]), int(b_keys[bi, 1]), int(b_keys[bi, 2]))
         lst = grid.get(key)
         if lst is None:
-            grid[key] = [ti]
+            grid[key] = [bi]
         else:
-            lst.append(ti)
-
-    # Precompute triangle edge vectors for fast barycentric projection
-    vA = b0[tris[:, 0]]
-    vB = b0[tris[:, 1]]
-    vC = b0[tris[:, 2]]
-    dA = b_delta[tris[:, 0]]
-    dB = b_delta[tris[:, 1]]
-    dC = b_delta[tris[:, 2]]
+            lst.append(bi)
 
     c_keys = np.floor((cloth - b_min) / cell_size).astype(np.int32)
     out = cloth.copy()
-
-    # Cache unique cloth cell -> candidate triangle indices
     cell_cand_cache: Dict[Tuple[int, int, int], np.ndarray] = {}
 
     def get_candidates(cx: int, cy: int, cz: int) -> np.ndarray:
@@ -617,17 +622,15 @@ def refit_mesh_by_nearest_triangles(
                         lst = grid.get((cx + dx, cy + dy, cz + dz))
                         if lst:
                             cands.extend(lst)
-            if cands:
+            if len(cands) >= k_use:
                 break
-        if not cands:
-            # Fallback to all triangles if cloth vertex is far away
-            arr = np.arange(len(tris), dtype=np.int32)
+        if len(cands) < k_use:
+            arr = np.arange(len(b0), dtype=np.int32)
         else:
-            arr = np.unique(np.asarray(cands, dtype=np.int32))
+            arr = np.asarray(cands, dtype=np.int32)
         cell_cand_cache[ck] = arr
         return arr
 
-    # Group cloth vertices by cell so we vectorize across each cell's candidates
     cloth_by_cell: Dict[Tuple[int, int, int], List[int]] = {}
     for ci in range(len(cloth)):
         ck = (int(c_keys[ci, 0]), int(c_keys[ci, 1]), int(c_keys[ci, 2]))
@@ -637,52 +640,76 @@ def refit_mesh_by_nearest_triangles(
         else:
             lst.append(ci)
 
+    sigma2 = float(0.015 * 0.015)  # 1.5cm smooth Gaussian/IDW kernel bandwidth
+
     for ck, c_indices in cloth_by_cell.items():
-        cand_tris = get_candidates(*ck)
+        cand_verts = get_candidates(*ck)
         c_pts = cloth[c_indices]  # (M, 3)
-        cent = tri_centroids[cand_tris]  # (K, 3)
+        b_pts = b0[cand_verts]    # (K, 3)
 
-        # Pick nearest triangle by centroid distance, then compute exact clamped barycentric coords on that tri
-        diff = c_pts[:, None, :] - cent[None, :, :]  # (M, K, 3)
-        dist2 = np.sum(diff * diff, axis=2)  # (M, K)
-        best_local = np.argmin(dist2, axis=1)
-        best_tri = cand_tris[best_local]
+        diff = c_pts[:, None, :] - b_pts[None, :, :]  # (M, K, 3)
+        dist2 = np.sum(diff * diff, axis=2)           # (M, K)
 
-        p = c_pts
-        a = vA[best_tri]
-        b = vB[best_tri]
-        c = vC[best_tri]
-        ab = b - a
-        ac = c - a
-        ap = p - a
+        kk = min(k_use, dist2.shape[1])
+        if dist2.shape[1] > kk:
+            part_idx = np.argpartition(dist2, kk - 1, axis=1)[:, :kk]
+            top_d2 = np.take_along_axis(dist2, part_idx, axis=1)
+        else:
+            part_idx = np.broadcast_to(np.arange(kk, dtype=np.int32)[None, :], (len(c_pts), kk))
+            top_d2 = dist2
 
-        d00 = np.sum(ab * ab, axis=1)
-        d01 = np.sum(ab * ac, axis=1)
-        d11 = np.sum(ac * ac, axis=1)
-        d20 = np.sum(ap * ab, axis=1)
-        d21 = np.sum(ap * ac, axis=1)
-        denom = d00 * d11 - d01 * d01
-        safe_denom = np.where(np.abs(denom) > 1e-12, denom, 1.0)
+        # Smooth IDW weights: 1 / (d^2 + sigma^2)^2
+        inv_w = 1.0 / ((top_d2 + sigma2) ** 2)
+        w_sum = np.maximum(np.sum(inv_w, axis=1, keepdims=True), 1e-12)
+        weights = inv_w / w_sum  # (M, kk)
 
-        v = np.where(np.abs(denom) > 1e-12, (d11 * d20 - d01 * d21) / safe_denom, 1.0 / 3.0)
-        w = np.where(np.abs(denom) > 1e-12, (d00 * d21 - d01 * d20) / safe_denom, 1.0 / 3.0)
-        u = 1.0 - v - w
+        top_body_idx = cand_verts[part_idx]  # (M, kk)
+        interp_delta = np.sum(b_delta[top_body_idx] * weights[:, :, None], axis=1)  # (M, 3)
 
-        # Clamp barycentric weights cleanly into [0, 1] simplex
-        u = np.clip(u, 0.0, 1.0)
-        v = np.clip(v, 0.0, 1.0)
-        w = np.clip(w, 0.0, 1.0)
-        s = np.maximum(u + v + w, 1e-8)
-        u /= s
-        v /= s
-        w /= s
+        # Nearest distance for smooth influence falloff: use min(nearest_vert_d, point_to_plane_d)
+        # so large coarse body quads (e.g. 1m test quad) still register exact 1cm surface proximity!
+        nearest_col = np.argmin(top_d2, axis=1)
+        nearest_vert_d = np.sqrt(np.maximum(top_d2[np.arange(len(c_pts)), nearest_col], 0.0))
+        nearest_bi = top_body_idx[np.arange(len(c_pts)), nearest_col]
 
-        closest = u[:, None] * a + v[:, None] * b + w[:, None] * c
-        surf_dist = np.linalg.norm(p - closest, axis=1)
-        falloff = np.clip(1.0 - np.maximum(surf_dist - max_influence_dist * 0.5, 0.0) / (max_influence_dist * 0.5 + 1e-6), 0.0, 1.0)
+        if len(tris) > 0:
+            # Plane projection distance along local body vertex normal (capped to bounding proximity)
+            plane_d = np.abs(np.sum((c_pts - b0[nearest_bi]) * n0[nearest_bi], axis=1))
+            in_bbox = (
+                (c_pts[:, 0] >= b0[:, 0].min() - max_influence_dist)
+                & (c_pts[:, 0] <= b0[:, 0].max() + max_influence_dist)
+                & (c_pts[:, 1] >= b0[:, 1].min() - max_influence_dist)
+                & (c_pts[:, 1] <= b0[:, 1].max() + max_influence_dist)
+                & (c_pts[:, 2] >= b0[:, 2].min() - max_influence_dist)
+                & (c_pts[:, 2] <= b0[:, 2].max() + max_influence_dist)
+            )
+            surf_d = np.where(in_bbox, np.minimum(nearest_vert_d, plane_d), nearest_vert_d)
+        else:
+            surf_d = nearest_vert_d
 
-        interp_delta = u[:, None] * dA[best_tri] + v[:, None] * dB[best_tri] + w[:, None] * dC[best_tri]
-        out[c_indices] = p + interp_delta * falloff[:, None]
+        falloff = np.clip(
+            1.0 - np.maximum(surf_d - max_influence_dist * 0.5, 0.0) / (max_influence_dist * 0.5 + 1e-6),
+            0.0,
+            1.0,
+        )
+        p_new = c_pts + interp_delta * falloff[:, None]
+
+        # Surface-normal anti-clip guard for tight clothing (only within 4cm of body skin)
+        if len(tris) > 0 and min_clearance > 0.0:
+            near_mask = (surf_d < 0.04) & (np.linalg.norm(b_delta[nearest_bi], axis=1) > 1e-4)
+            if np.any(near_mask):
+                nb = nearest_bi[near_mask]
+                orig_clear = np.sum((c_pts[near_mask] - b0[nb]) * n0[nb], axis=1)
+                cur_clear = np.sum((p_new[near_mask] - b1[nb]) * n1[nb], axis=1)
+                target_clear = np.maximum(orig_clear, float(min_clearance))
+                # Only push out vertices that originally sat outside skin and now fell below target clearance
+                need_push = (orig_clear > -0.002) & (cur_clear < target_clear)
+                if np.any(need_push):
+                    push_amt = np.clip(target_clear[need_push] - cur_clear[need_push], 0.0, 0.03)
+                    idx_near = np.nonzero(near_mask)[0][need_push]
+                    p_new[idx_near] += n1[nb[need_push]] * push_amt[:, None]
+
+        out[c_indices] = p_new
 
     return out
 

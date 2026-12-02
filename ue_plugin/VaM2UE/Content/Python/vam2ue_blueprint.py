@@ -42,6 +42,13 @@ def create_modular_character_blueprint(char_name, body_mesh, child_parts, groom_
     bp_name = f"BP_{char_name}"
     bp_path = f"{dest_dir}/{bp_name}"
 
+    # Recreate cleanly on re-import so old/duplicate modular subobjects never accumulate
+    if EAL.does_asset_exist(bp_path):
+        try:
+            EAL.delete_asset(bp_path)
+        except Exception:
+            pass
+
     if EAL.does_asset_exist(bp_path):
         bp = unreal.load_asset(bp_path)
     else:
