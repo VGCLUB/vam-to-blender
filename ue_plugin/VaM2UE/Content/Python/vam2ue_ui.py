@@ -13,6 +13,7 @@ import sys
 import unreal
 
 import vam2ue_importer
+import vam2ue_materials
 
 
 def _pick_manifest_win32():
@@ -88,4 +89,21 @@ def open_import_dialog():
     except Exception as exc:
         unreal.log_error(f"[VaM2UE] Import failed: {exc}")
         unreal.EditorDialog.show_message("VaM2UE v3.0 Error", str(exc), unreal.AppMsgType.OK)
+        return None
+
+
+def rebuild_lookdev_masters():
+    """One-click rebuild/upgrade all VaM2UE Master Materials to v3.1 VaM-Fidelity LookDev."""
+    try:
+        masters = vam2ue_materials.ensure_master_materials(force_rebuild=True)
+        unreal.EditorDialog.show_message(
+            "VaM2UE v3.1 LookDev",
+            f"Successfully rebuilt {len(set(masters.values()))} HD Master Materials + SP_VaM_Skin SubsurfaceProfile!\n"
+            f"All VaM characters using /Game/VaM2UE/MasterMaterials/ will now render with v3.1 LookDev shaders.",
+            unreal.AppMsgType.OK,
+        )
+        return masters
+    except Exception as exc:
+        unreal.log_error(f"[VaM2UE] Master Material rebuild failed: {exc}")
+        unreal.EditorDialog.show_message("VaM2UE v3.1 Error", str(exc), unreal.AppMsgType.OK)
         return None

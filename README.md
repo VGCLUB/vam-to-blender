@@ -2,6 +2,14 @@
 
 一套三端配套免费开源插件（**VaM C# 插件** + **Blender 4.2–5.1 插件** + **UE 5.3–5.8 纯 Python 编辑器插件 `VaM2UE`**），在 v2.0「VaM ↔ Blender 双向修改导回」的基础上，v3.0 全面新增 **4 大核心能力**：
 
+### v3.1 专项材质与贴图质感优化（LookDev 升级）
+- **VaM 导出端修复双 Gamma 压暗**：`VaM2BlenderExporter.cs` 仅对法线贴图使用 Linear RenderTexture，`_GlossTex` / `_SpecTex` / `_AlphaTex` 不再被 Unity 二次 Gamma 压暗，彻底解决导入后皮肤死哑光、睫毛发虚变细的问题。
+- **Blender 端 `vam_lookdev.py` 高还原着色引擎**：导入自动生效，侧栏贴图工作台另提供「**一键优化全部材质**」与「**+ 影棚打光**」按钮——自动修复历史导出包的压暗光泽/高光/睫毛贴图，提供水润微油清漆瓷肌、镜面唇釉湿润双唇、Fresnel 水润角膜高光 + 宝石感虹膜、丝绸边缘光泽、金属饰品高光及柔顺各向异性发丝，并配置 `Khronos PBR Neutral` + 3 点人像棚拍灯光。
+- **UE5 端 9 套高清 LookDev 主材质与 DirectX 法线校准**：
+  - 导入法线贴图自动开启 `flip_green_channel = True`（OpenGL `+Y` → DirectX `-Y`），服装刺绣、皮肤纹理与唇纹立体凹凸不再反向受光；
+  - 皮肤与双唇升级为 MetaHuman 同款 `MSM_SUBSURFACE_PROFILE`（程序化生成 `SP_VaM_Skin` / `SP_VaM_Lips` 双叶高光次表面配置，通透瓷肌且绝无暗红背光带）；
+  - 独立 `M_VaM_Lips` 湿润唇釉、`M_VaM_EyeCornea` Fresnel 水润角膜、`M_VaM_IrisPupil` 虹膜微自发光提亮、`M_VaM_Cloth*` 丝绸边缘光泽 + SpecTex 接入、`M_VaM_HairCard` 丝滑发片高光，并在 `Tools → VaM2UE` 新增「一键升级/重建高清主材质 (v3.1)」菜单。
+
 ### v3.0 全新特性
 1. **VaM 形态键映射进 Blender（带分组滑条 + 智能防冲突回导）**：
    - VaM 端按预设（默认「当前激活 + 脸部/身形核心 + ARKit 52 表情」或自定义关键词）导出稀疏二进制形态键 `body_morphs.v2bmk`，自动过滤会移动骨骼的特殊 Morph，杜绝关节错位。

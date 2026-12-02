@@ -29,6 +29,7 @@ from bpy.props import (
 from bpy_extras.io_utils import ImportHelper
 
 from . import vam_core_math as vcm
+from . import vam_lookdev
 from . import vam_roundtrip
 
 
@@ -672,6 +673,32 @@ class VIEW3D_PT_vam_textures(bpy.types.Panel):
         row_t.prop(scene, "vam_tex_tint_factor", text="强度", slider=True)
         box_adj.operator(VAM_OT_tex_bake_adjust.bl_idname, icon="RENDER_STILL")
 
+        box_ld = layout.box()
+        box_ld.label(text="VaM 级材质与渲染优化 (v3.1)", icon="SHADING_RENDERED")
+        row_ld = box_ld.row(align=True)
+        op_m = row_ld.operator("vam2blender.upgrade_lookdev", text="一键优化全部材质", icon="MATERIAL")
+        op_m.setup_studio = False
+        op_s = row_ld.operator("vam2blender.upgrade_lookdev", text="+ 影棚打光", icon="LIGHT_SUN")
+        op_s.setup_studio = True
+
+
+class VAM_OT_upgrade_lookdev(bpy.types.Operator):
+    """一键将当前 VaM 人物皮肤/唇妆/眼睛/睫毛/头发/衣服材质升级为 v3.1 高保真 VaM 级材质"""
+    bl_idname = "vam2blender.upgrade_lookdev"
+    bl_label = "一键优化 VaM 级材质"
+    bl_options = {"REGISTER", "UNDO"}
+
+    setup_studio: BoolProperty(name="配置 VaM 人像三点布光与色彩管理", default=False)
+
+    def execute(self, context):
+        n = vam_lookdev.upgrade_character_lookdev(context, setup_studio=self.setup_studio)
+        if n <= 0:
+            self.report({"WARNING"}, "未找到可优化的 VaM 人物材质")
+            return {"CANCELLED"}
+        extra = " + 人像影棚三点布光" if self.setup_studio else ""
+        self.report({"INFO"}, f"已升级 {n} 个材质为 VaM v3.1 高保真质感{extra}")
+        return {"FINISHED"}
+
 
 CLASSES = (
     VAM_PG_tex_slot,
@@ -683,6 +710,7 @@ CLASSES = (
     VAM_OT_tex_open_external,
     VAM_OT_tex_reload_all,
     VAM_OT_tex_restore_original,
+    VAM_OT_upgrade_lookdev,
     VIEW3D_PT_vam_textures,
 )
 

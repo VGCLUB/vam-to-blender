@@ -166,6 +166,8 @@ def _classify_ue_archetype(mat, role):
         return "skin", False
     if role == "hair_card" or "hair" in raw_name or "scalp" in raw_name:
         return "hair_card", True
+    if any(k in raw_name for k in ("jinshu", "metal", "gold", "silver", "chrome", "shipin", "erzhui", "fenghuang", "etou", "xianglian")):
+        return "metal", True
     # Check material transparency
     alpha_mode = getattr(mat, "surface_render_method", "DITHERED")
     if alpha_mode == "BLENDED":
@@ -174,8 +176,9 @@ def _classify_ue_archetype(mat, role):
 
 
 def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_key, ue_textures_list, auto_bake_adjust=True):
-    """Inspect a Blender material, export all referenced PNGs (auto-baking Texture Studio adjustments),
-    and return a ue_manifest.json material dict."""
+    """Inspect a Blender material, export all referenced PNGs (auto-baking Texture Studio adjustments
+    and recovering perceptual midtones from gamma-crushed VaM linear-blitted maps),
+    and return a v3.1 LookDev ue_manifest.json material dict."""
     archetype, two_sided = _classify_ue_archetype(mat, role)
     info = vam_roundtrip._find_connected_images_in_material(mat)
 
@@ -184,7 +187,7 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
             return ""
         # Check if material has live unbaked Texture Studio adjustments on this role
         adj = vam_textures.get_material_adjust_params(mat, role=tex_role) if auto_bake_adjust else None
-        cache_key = (img.as_pointer(), json.dumps(adj, sort_keys=True) if adj else "")
+        cache_key = (img.as_pointer(), tex_role, archetype, json.dumps(adj, sort_keys=True) if adj else "")
         if cache_key in exported_tex_by_key:
             return exported_tex_by_key[cache_key]
 
@@ -195,7 +198,8 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
         rel_p = f"textures/{fname}"
 
         if tex_role == "alpha" and img.size[0] > 0 and img.size[1] > 0:
-            # Normalize any RGBA or RGB alpha image into a crisp grayscale mask so UE5 AlphaTex.R works universally!
+            # Normalize any RGBA or RGB/Green-channel VaM alpha image into a crisp grayscale mask
+            # AND recover gamma-crushed eyelash/lace alpha masks so UE5 AlphaTex.R stays full & lush!
             w, h = img.size[0], img.size[1]
             px = np.empty(w * h * 4, dtype=np.float32)
             img.pixels.foreach_get(px)
@@ -204,7 +208,12 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
             if float(a_ch.min()) < 0.98 and float(a_ch.max()) > 0.02:
                 mask = a_ch
             else:
-                mask = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+                luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+                mask = np.maximum(luma, arr[:, :, 1])
+            nz = mask[mask > 0.004]
+            nz_mean = float(np.mean(nz)) if len(nz) > 32 else float(np.mean(mask))
+            if archetype == "eyelash" or nz_mean < 0.28:
+                mask = np.power(np.clip(mask, 0.0, 1.0), 0.45)
             out_rgba = np.ones((h, w, 4), dtype=np.float32)
             out_rgba[:, :, 0] = mask
             out_rgba[:, :, 1] = mask
@@ -215,6 +224,28 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
                 vam_roundtrip._save_blender_image_png(tmp_img, abs_p)
             finally:
                 bpy.data.images.remove(tmp_img)
+        elif tex_role in ("gloss", "specular") and img.size[0] > 0 and img.size[1] > 0:
+            # Recover perceptual range from gamma-crushed VaM linear-blitted Gloss / Specular maps!
+            w, h = img.size[0], img.size[1]
+            px = np.empty(w * h * 4, dtype=np.float32)
+            img.pixels.foreach_get(px)
+            arr = px.reshape((h, w, 4))
+            luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+            nz = luma[luma > 0.004]
+            nz_mean = float(np.mean(nz)) if len(nz) > 32 else float(np.mean(luma))
+            thresh = 0.34 if tex_role == "gloss" else 0.22
+            if nz_mean < thresh:
+                out_rgba = arr.copy()
+                out_rgba[:, :, :3] = np.power(np.clip(arr[:, :, :3], 0.0, 1.0), 0.46)
+                out_rgba[:, :, 3] = 1.0
+                tmp_img = bpy.data.images.new(name="__vam_ue_tmp_lin", width=w, height=h, alpha=True)
+                try:
+                    tmp_img.pixels.foreach_set(out_rgba.ravel())
+                    vam_roundtrip._save_blender_image_png(tmp_img, abs_p)
+                finally:
+                    bpy.data.images.remove(tmp_img)
+            else:
+                vam_roundtrip._save_blender_image_png(img, abs_p)
         elif adj is not None and img.size[0] > 0 and img.size[1] > 0:
             w, h = img.size[0], img.size[1]
             px = np.empty(w * h * 4, dtype=np.float32)
@@ -258,12 +289,21 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
     }
 
     tint = info.get("base_color_srgb") or [1.0, 1.0, 1.0, 1.0]
-    root_col = [0.1, 0.06, 0.04, 1.0]
-    tip_col = [0.22, 0.14, 0.09, 1.0]
-    roughness = 0.45
+    root_col = [0.025, 0.020, 0.032, 1.0]
+    tip_col = [0.055, 0.045, 0.070, 1.0]
+    spec_col = [0.42, 0.44, 0.56, 1.0]
+    roughness = 0.44
+    roughness_min = 0.12
+    roughness_max = 0.85
     metallic = 0.0
-    specular = 0.35
+    specular = 0.42
     opacity = 1.0
+    normal_strength = 0.75
+    coat_weight = 0.0
+    coat_roughness = 0.15
+    fresnel_strength = 0.08
+    sss_weight = 0.72
+    emissive_boost = 0.0
 
     if mat.node_tree:
         bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
@@ -277,13 +317,12 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
             if role == "hair_card" and not bsdf.inputs["Base Color"].is_linked:
                 c = bsdf.inputs["Base Color"].default_value
                 rc = [vam_roundtrip.linear_to_srgb(c[0]), vam_roundtrip.linear_to_srgb(c[1]), vam_roundtrip.linear_to_srgb(c[2])]
-                # Lift pure (0,0,0) hair slightly so UE5 specular highlights read cleanly without washing gray
-                if max(rc) < 0.04:
-                    root_col = [0.018, 0.015, 0.022, 1.0]
-                    tip_col = [0.035, 0.030, 0.042, 1.0]
+                if max(rc) < 0.05:
+                    root_col = [0.022, 0.018, 0.030, 1.0]
+                    tip_col = [0.050, 0.042, 0.068, 1.0]
                 else:
                     root_col = [rc[0], rc[1], rc[2], 1.0]
-                    tip_col = [min(1.0, rc[0] * 1.35), min(1.0, rc[1] * 1.35), min(1.0, rc[2] * 1.35), 1.0]
+                    tip_col = [min(1.0, rc[0] * 1.4), min(1.0, rc[1] * 1.4), min(1.0, rc[2] * 1.4), 1.0]
         for n in mat.node_tree.nodes:
             if n.type == "VALTORGB" and len(n.color_ramp.elements) >= 2:
                 e0 = n.color_ramp.elements[0].color
@@ -292,14 +331,68 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
                 tip_col = [vam_roundtrip.linear_to_srgb(e1[0]), vam_roundtrip.linear_to_srgb(e1[1]), vam_roundtrip.linear_to_srgb(e1[2]), 1.0]
                 break
 
-    if archetype == "eye_cornea":
-        opacity = 0.04
-        roughness = 0.02
+    # Calibrate v3.1 VaM LookDev scalars per archetype
+    if archetype == "skin":
+        roughness = 0.42
+        roughness_min = 0.30
+        roughness_max = 0.58
+        specular = 0.46
+        normal_strength = 0.55
+        fresnel_strength = 0.12
+        sss_weight = 0.72
+    elif archetype == "lips":
+        roughness = 0.24
+        roughness_min = 0.16
+        roughness_max = 0.36
+        specular = 0.55
+        normal_strength = 0.58
+        coat_weight = 0.52
+        coat_roughness = 0.08
+        fresnel_strength = 0.10
+    elif archetype == "eye_cornea":
+        opacity = 0.025
+        roughness = 0.015
+        specular = 1.0
+        fresnel_strength = 0.30
+    elif archetype == "iris":
+        roughness = 0.24
+        roughness_min = 0.16
+        roughness_max = 0.36
+        specular = 0.48
+        emissive_boost = 0.08
+    elif archetype == "pupil":
+        tint = [0.012, 0.012, 0.014, 1.0]
+        roughness = 0.20
+        specular = 0.25
+        emissive_boost = 0.0
+    elif archetype == "eyelash":
+        tint = [0.015, 0.012, 0.016, 1.0]
+        roughness = 0.42
+        specular = 0.28
+    elif archetype == "hair_card":
+        roughness = 0.36
+        specular = 0.42
+        fresnel_strength = 0.22
+    elif archetype == "metal" or metallic >= 0.5:
+        archetype = "metal"
+        metallic = max(metallic, 0.74)
+        roughness = min(roughness, 0.22)
+        roughness_min = 0.10
+        roughness_max = 0.36
+        specular = 0.75
+        normal_strength = 0.85
+        fresnel_strength = 0.06
     elif archetype == "cloth_opaque":
         if opacity < 0.85:
             archetype = "cloth_translucent"
         elif tex_refs["alpha"]:
             archetype = "cloth_masked"
+        roughness = min(max(roughness, 0.32), 0.62)
+        roughness_min = 0.22
+        roughness_max = 0.68
+        specular = 0.42
+        normal_strength = 0.85
+        fresnel_strength = 0.16
 
     return {
         "archetype": archetype,
@@ -309,14 +402,22 @@ def _extract_ue_material_entry(mat, slot_name, role, tex_dir, exported_tex_by_ke
             "tint": [round(float(x), 4) for x in tint[:4]],
             "rootColor": [round(float(x), 4) for x in root_col[:4]],
             "tipColor": [round(float(x), 4) for x in tip_col[:4]],
+            "specColor": [round(float(x), 4) for x in spec_col[:4]],
         },
         "scalars": {
             "roughness": round(float(roughness), 4),
+            "roughnessMin": round(float(roughness_min), 4),
+            "roughnessMax": round(float(roughness_max), 4),
             "metallic": round(float(metallic), 4),
             "specular": round(float(specular), 4),
-            "normalStrength": 0.8,
+            "normalStrength": round(float(normal_strength), 4),
             "opacity": round(float(opacity), 4),
             "alphaAdjust": 0.0,
+            "coatWeight": round(float(coat_weight), 4),
+            "coatRoughness": round(float(coat_roughness), 4),
+            "fresnelStrength": round(float(fresnel_strength), 4),
+            "sssWeight": round(float(sss_weight), 4),
+            "emissiveBoost": round(float(emissive_boost), 4),
         },
     }
 

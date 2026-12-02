@@ -34,8 +34,24 @@ def _register_vam2ue_menus():
             "import vam2ue_ui; vam2ue_ui.open_import_dialog()",
         )
         tools_menu.add_menu_entry(section_name, entry)
+
+        entry_lookdev = unreal.ToolMenuEntry(
+            name="VaM2UE_RebuildLookDevMasters",
+            type=unreal.MultiBlockType.MENU_ENTRY,
+        )
+        entry_lookdev.set_label("VaM2UE: Upgrade / Rebuild HD LookDev Master Materials (v3.1)")
+        entry_lookdev.set_tool_tip(
+            "Rebuild all VaM2UE Master Materials with v3.1 MetaHuman SubsurfaceProfile skin, "
+            "ClearCoat glossy lips, Fresnel watery cornea, luminous iris, silk sheen, and hair highlights."
+        )
+        entry_lookdev.set_string_command(
+            unreal.ToolMenuStringCommandType.PYTHON,
+            "",
+            "import vam2ue_ui; vam2ue_ui.rebuild_lookdev_masters()",
+        )
+        tools_menu.add_menu_entry(section_name, entry_lookdev)
         menus.refresh_all_widgets()
-        unreal.log("[VaM2UE] Registered Tools -> VaM2UE v3.0 menu entry.")
+        unreal.log("[VaM2UE] Registered Tools -> VaM2UE v3.1 menu entries.")
     except Exception as exc:
         unreal.log_warning(f"[VaM2UE] Menu registration skipped (headless/non-UI mode): {exc}")
 

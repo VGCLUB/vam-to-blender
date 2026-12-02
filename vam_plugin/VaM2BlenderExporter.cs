@@ -2212,7 +2212,9 @@ namespace VaM2Blender
                     if (tex == null) continue;
 
                     bool isNormal = (prop == "_BumpMap" || prop == "_DetailNormalMap");
-                    bool isLinear = isNormal || prop == "_GlossTex" || prop == "_SpecTex" || prop == "_AlphaTex" || prop == "_MetallicGlossMap" || prop == "_OcclusionMap";
+                    // Only Normal maps are linear in Unity; Gloss/Spec/Alpha in VaM are loaded as sRGB Texture2Ds.
+                    // Blitting sRGB maps into a Linear RenderTexture applies an unwanted pow(x, 2.2) crush!
+                    bool isLinear = isNormal;
 
                     string texId = ExportTexture(tex, displayName + "_" + prop.TrimStart('_'), isNormal, isLinear, texDir);
                     if (!string.IsNullOrEmpty(texId))

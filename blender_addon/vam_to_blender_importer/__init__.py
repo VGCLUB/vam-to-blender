@@ -25,6 +25,7 @@ from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix, Vector
 
 from . import vam_core_math
+from . import vam_lookdev
 from . import vam_morphs
 from . import vam_roundtrip
 from . import vam_textures
@@ -692,6 +693,12 @@ class MaterialBuilder:
 
         self.built_materials[cache_key] = mat
         vam_roundtrip.tag_material_for_roundtrip(mat, meta, category)
+        # Apply v3.1 VaM LookDev calibration automatically on import!
+        obj_role = "body" if category == "body" else ("hair_mesh" if category == "hair_mesh" else "clothing")
+        try:
+            vam_lookdev.upgrade_material_to_vam_lookdev(mat, obj_role=obj_role)
+        except Exception:
+            pass
         return mat
 
     def build_sim_hair_material(self, sh_meta):
@@ -751,6 +758,10 @@ class MaterialBuilder:
         set_bsdf_input(bsdf, ("Coat Weight", "Clearcoat"), 0.0)
         set_bsdf_input(bsdf, ("Sheen Weight", "Sheen"), 0.0)
 
+        try:
+            vam_lookdev.upgrade_material_to_vam_lookdev(mat, obj_role="hair_curve")
+        except Exception:
+            pass
         return mat
 
 
